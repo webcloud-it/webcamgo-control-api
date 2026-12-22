@@ -20,15 +20,16 @@ importers:
       onvif:
         specifier: ^0.6.3
         version: 0.6.9
-      pg:
-        specifier: ^8.23.1
-        version: 8.23.1
       sharp:
         specifier: ^0.35.1
         version: 0.35.1
       undici:
         specifier: ^6.19.8
         version: 6.27.0
+    devDependencies:
+      pg:
+        specifier: ^8.23.1
+        version: 8.23.1
 
 packages:
 

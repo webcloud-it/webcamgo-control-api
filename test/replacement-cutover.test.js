@@ -2,7 +2,6 @@
 
 const assert = require('node:assert/strict')
 const {spawnSync} = require('node:child_process')
-const {randomBytes} = require('node:crypto')
 const {once} = require('node:events')
 const {test} = require('node:test')
 const express = require('express')
@@ -11,6 +10,7 @@ const sharp = require('sharp')
 const {replacementRouter, probeRoutes} = require('../replacement-api')
 const {makeLiveMedia, parsePlaylist} = require('../replacement-live-media')
 const {createCutovers, encoderClients, sourceRevision} = require('../replacement-cutover')
+const {createReplacementDatabase} = require('../replacement-hasura')
 
 test('live HLS segments stay on the configured service and only advancing segments qualify', () => {
   const service = new URL('http://127.0.0.1:8080/fixture/playlist.m3u8')
@@ -39,6 +39,23 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   assert.match(dbUrl.pathname, /^\/webcam_replacement_/)
   const db = new Pool({connectionString: dbUrl.toString()})
   t.after(() => db.end())
+  const statements = []
+  const hasura = createReplacementDatabase({
+    endpoint: 'https://webcamgo.example.test/v1/graphql', secret: 'fixture-hasura',
+    async fetchImpl(url, request) {
+      assert.equal(url.pathname, '/v1/query')
+      assert.equal(request.headers['x-hasura-admin-secret'], 'fixture-hasura')
+      const {type, args} = JSON.parse(request.body)
+      assert.equal(type, 'run_sql')
+      statements.push(args.sql)
+      try {
+        const {rows} = await db.query(args.sql)
+        return Response.json({result_type: 'TuplesOk', result: [['json_agg'], [JSON.stringify(rows[0].coalesce)]]})
+      } catch (error) {
+        return Response.json({internal: {error: {status_code: error.code}}}, {status: 400})
+      }
+    },
+  })
   const ffmpeg = process.env.WEBCAM_TEST_FFMPEG
   const segment = spawnSync(ffmpeg, ['-loglevel','error','-f','lavfi','-i','color=blue:size=160x96:rate=5',
     '-t','1','-c:v','libx264','-f','mpegts','pipe:1'], {windowsHide: true}).stdout
@@ -86,16 +103,14 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   const media = makeLiveMedia({streamBase: `${mediaOrigin}/hls/`, snapshotBase: `${mediaOrigin}/snapshots/`, ffmpeg,
     renderPrivateSnapshot: async () => jpeg})
   const cutovers = createCutovers({
-    db, media, encoders: encoderClients({'fixture-encoder': encoderOrigin}, secret),
-    rollbackKey: randomBytes(32),
+    db: hasura, media, encoders: encoderClients({'fixture-encoder': encoderOrigin}, secret),
     timeoutMs: 60000, now: () => time,
   })
   const app = express()
   app.use(express.json())
   app.use('/v1/replacements', replacementRouter({
-    db, cutovers, activationEnabled: true,
+    db: hasura, cutovers, activationEnabled: true,
     authorize(req, res, next) { req.auth = {payload: {sub: 'fixture-operator'}}; next() },
-    authorizeActivation(req, res, next) { next() },
     checkRoute: probeRoutes('192.0.2.0/24', '198.51.100.0/24'),
     probes: {
       validate() {},
@@ -116,6 +131,12 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   async function activeConfig(id) {
     return (await db.query('SELECT webcam_replacement.configuration($1) AS cfg', [id])).rows[0].cfg
   }
+  async function stage(id, password, routerPassword = null) {
+    // The existing Directus item API creates this row. The Hasura transport sees only its ID.
+    await db.query(`INSERT INTO public.webcam_access (id, host, http_port, rtsp_port, "user", password, mikrotik_password)
+      VALUES ($1, $2, 80, 554, 'replacement', $3, $4)`,
+    [id, `replacement-${id}.invalid`, password, routerPassword])
+  }
   async function prepare(original, serial, host, newVpn = false) {
     reportedSerial = serial
     const start = await request('POST', '', {webcamId: original.id})
@@ -123,6 +144,11 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
     const path = `/${start.data.id}`
     const endpoint = {host, http_port: 80, rtsp_port: 554, user: 'fixture', url_rtsp: '', vpn: false}
     const destination = {...endpoint, host: host.replace('192.0.2.', '198.51.100.')}
+    const inlineCredentials = await request('PUT', path, {
+      revision: 0, mode: 'direct', lab: {...endpoint, url_rtsp: 'rtsp://camera:inline-secret@192.0.2.87/stream'},
+      target: destination, password: 'synthetic-only',
+    })
+    assert.equal(inlineCredentials.status, 400)
     const wrongTarget = await request('PUT', path, {
       revision: 0, mode: 'direct', lab: endpoint, target: endpoint, password: 'synthetic-only',
     })
@@ -157,7 +183,10 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   const {id, path, revision, password} = prepared
   const routerPassword = 'synthetic-router-password'
   assert.deepEqual(await activeConfig(original.id), before)
-  assert.equal((await request('POST', `${path}/activate`, {revision, password, installed: false})).status, 400)
+  await stage(id, password, routerPassword)
+  const activation = {revision, accessId: id, installed: true}
+  assert.equal((await request('POST', `${path}/activate`, {...activation, installed: false})).status, 400)
+  assert.equal((await request('POST', `${path}/activate`, {...activation, accessId: before.access_id})).status, 409)
   assert.equal(encoderRequests.length, 0)
   assert.equal(requests.length, 0)
   // Neither the public media paths nor the encoder catalog accept the office instance.
@@ -165,22 +194,24 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   assert.equal((await fetch(`${mediaOrigin}/snapshots/${prepared.slug}.jpg`)).status, 404)
   assert.equal((await db.query('SELECT id FROM public.webcams2 WHERE id = $1 OR slug = $2', [id, prepared.slug])).rowCount, 0)
   reportedSerial = 'WRONG-DEVICE'
-  assert.equal((await request('POST', `${path}/activate`, {revision, password, installed: true})).status, 409)
+  assert.equal((await request('POST', `${path}/activate`, activation)).status, 409)
   assert.deepEqual(await activeConfig(original.id), before)
   assert.equal(encoderRequests.filter(entry => entry.path.endsWith('/reload')).length, 0)
   reportedSerial = 'SITE-FIXTURE'
-  const activated = await request('POST', `${path}/activate`, {revision, password, routerPassword, installed: true})
+  const activated = await request('POST', `${path}/activate`, activation)
   assert.equal(activated.status, 200, JSON.stringify(activated.data))
   assert.equal(activated.data.cutover.phase, 'encoder')
   assert.equal((await activeConfig(original.id)).access.host, '198.51.100.87')
+  assert.equal((await activeConfig(original.id)).access_id, before.access_id)
   assert.equal((await activeConfig(original.id)).access.mikrotik_vpn_cert, 'wgo-m321.vpn-certs.webcamgo.com')
-  const {rows: [archive]} = await db.query(`SELECT o.original, c.rollback_credentials
-    FROM webcam_replacement.operations o JOIN webcam_replacement.cutovers c ON c.operation_id = o.id
-    WHERE o.id = $1`, [id])
+  const {rows: [archive]} = await db.query(
+    'SELECT original, previous_access_id FROM webcam_replacement.operations WHERE id = $1', [id]
+  )
   assert.equal(Object.hasOwn(archive.original.access, 'password'), false)
   assert.equal(Object.hasOwn(archive.original.access, 'mikrotik_password'), false)
-  assert.match(archive.rollback_credentials, /^[A-Za-z0-9_-]+$/)
-  assert.equal(Object.hasOwn(activated.data.cutover, 'rollback_credentials'), false)
+  assert.equal(Object.hasOwn(activated.data, 'previous_access_id'), false)
+  assert.notEqual(archive.previous_access_id, before.access_id)
+  assert.equal((await db.query('SELECT 1 FROM public.webcam_access WHERE id = $1', [id])).rowCount, 1)
   await cutovers.advance(id)
   assert.equal((await request('GET', path)).data.cutover.detail, 'snapshot_not_fresh')
   assert.equal((await db.query('SELECT 1 FROM webcam_replacement.test_instances WHERE id = $1', [id])).rowCount, 1)
@@ -198,6 +229,7 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   assert.equal(catalog.data[0].last_operation_id, id)
   assert.equal((await db.query('SELECT 1 FROM webcam_replacement.test_instances WHERE id = $1', [id])).rowCount, 0)
   assert.equal((await db.query('SELECT 1 FROM webcam_replacement.vpn_reservations WHERE instance_id = $1', [id])).rowCount, 0)
+  assert.equal((await db.query('SELECT 1 FROM public.webcam_access WHERE id = $1', [id])).rowCount, 0)
   assert.ok(encoderRequests.every(entry => entry.path.startsWith(`/v1/streams/${original.id}/`)))
   assert.ok(requests.filter(path => path.includes(prepared.slug)).length === 2)
 
@@ -216,25 +248,13 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   ) SELECT webcams_id AS id FROM link`)
   const previous = await activeConfig(other.id)
   const failed = await prepare(other, 'RESTORE-FIXTURE', '192.0.2.92')
+  await stage(failed.id, failed.password)
   snapshotFresh = false
   const result = await request('POST', `${failed.path}/activate`, {
-    revision: failed.revision, password: failed.password, installed: true,
+    revision: failed.revision, accessId: failed.id, installed: true,
   })
   assert.equal(result.status, 200, JSON.stringify(result.data))
   await cutovers.advance(failed.id)
-  const applied = await activeConfig(other.id)
-  // An envelope from a different operation must not authorize any restoration.
-  const {rows: [savedEnvelope]} = await db.query(
-    'SELECT rollback_credentials FROM webcam_replacement.cutovers WHERE operation_id = $1', [failed.id]
-  )
-  await db.query('UPDATE webcam_replacement.cutovers SET rollback_credentials = $2 WHERE operation_id = $1',
-    [failed.id, archive.rollback_credentials])
-  await request('POST', `${failed.path}/rollback`, {})
-  const blocked = await request('GET', failed.path)
-  assert.equal(blocked.data.cutover.detail, 'rollback_credentials_unavailable')
-  assert.deepEqual(await activeConfig(other.id), applied)
-  await db.query(`UPDATE webcam_replacement.cutovers SET rollback_credentials = $2,
-    phase = 'media', failure = NULL WHERE operation_id = $1`, [failed.id, savedEnvelope.rollback_credentials])
   time += 61000
   await cutovers.advance(failed.id)
   const rolledBack = (await request('GET', failed.path)).data
@@ -248,4 +268,7 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   assert.equal((await request('GET', failed.path)).data.cutover.phase, 'restored')
   assert.equal((await db.query('SELECT 1 FROM webcam_replacement.test_instances WHERE id = $1', [failed.id])).rowCount, 1)
   assert.ok(encoderRequests.some(entry => entry.body?.generation === `${failed.id}:restore`))
+  for (const password of [prepared.password, routerPassword, previous.access.password]) {
+    assert.ok(statements.every(sql => !sql.includes(password) && !sql.includes(Buffer.from(password).toString('base64'))))
+  }
 })

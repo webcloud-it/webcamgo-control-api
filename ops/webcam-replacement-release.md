@@ -19,16 +19,13 @@ reale, da autorizzare separatamente dall'installazione dei componenti.
    `webcam_software`, `encoders` ed `encoders_webcams`. Verificare che gli
    hostname effettivi corrispondano alle assegnazioni di Westlake. Accertare
    che i ruoli pubblici di Directus e Hasura non espongano lo schema
-   `webcam_replacement`. Preparare un ruolo privato dedicato per la Control
-   API, con i permessi di lettura e scrittura necessari ai comandi e senza
-   assegnarlo all'utente browser.
-2. Indicare distintamente i CIDR IPv4 degli endpoint camera raggiungibili
-   in ufficio e sul posto. L'API respinge indirizzi che ricadono in entrambe
-   le reti e un indirizzo d'ufficio non è un bersaglio di attivazione.
-   Preparare una rotta di collaudo anche quando il nuovo MikroTik prova il
-   proprio tunnel VPN in ufficio. Verificare connettività, ACL di uscita,
-   VPN e identità RouterOS. Lasciare disponibile il percorso precedente
-   fino alla verifica finale.
+   `webcam_replacement` o accessi temporanei. Verificare la creazione per ID
+   mediante il client Directus esistente. Provare il collegamento Hasura
+   della Control API con una query in sola lettura.
+2. Limitare le sonde alle reti degli apparati già instradate. Verificare
+   connettività, ACL di uscita, VPN e identità RouterOS. Lasciare disponibile
+   il percorso precedente fino alla verifica finale. La conferma esplicita
+   dell'installazione fisica è obbligatoria anche sui tunnel già raggiungibili.
 3. Su una webcam di collaudo autorizzata, verificare che la playlist effettiva
    esponga una sequenza crescente e segmenti nuovi decodificabili.
    La Control API accetta la variante sullo stesso origin oppure il
@@ -58,13 +55,12 @@ reale, da autorizzare separatamente dall'installazione dei componenti.
    Control API. Se l'aggiornamento dell'immagine dell'encoder è su singola
    replica, pianificare la breve interruzione iniziale del servizio. Durante
    una sostituzione l'endpoint riavvia soltanto l'UUID richiesto.
-3. Aggiornare la Control API con FFmpeg. Configurare connessione PostgreSQL
-   privata, Auth0 e scope nominativi già documentati. Configurare
+3. Aggiornare la Control API con FFmpeg. Riutilizzare Hasura e impostare
+   l'emittente e il client Auth0 esistenti di Facile. Configurare
    `WEBCAM_REPLACEMENT_ENCODERS` come oggetto JSON da hostname Westlake
    a origin interno e `WEBCAM_REPLACEMENT_ENCODER_TOKEN` con il token
    corrispondente. Impostare `WEBCAM_REPLACEMENT_PROBE_CIDRS`,
-   `WEBCAM_REPLACEMENT_LAB_CIDRS`, `WEBCAM_REPLACEMENT_SITE_CIDRS` e,
-   per i tunnel, `WEBCAM_REPLACEMENT_VPN_CIDRS`.
+   e, per i tunnel, `WEBCAM_REPLACEMENT_VPN_CIDRS`.
    Gli origin di verifica predefiniti sono
    `https://live.webcamgo.com/` e `https://snapshot.webcamgo.com/`;
    si possono impostare esplicitamente con
@@ -72,11 +68,7 @@ reale, da autorizzare separatamente dall'installazione dei componenti.
    Il timeout di verifica è `WEBCAM_REPLACEMENT_LIVE_TIMEOUT_SECONDS`,
    180 secondi di default. Mantenere
    `WEBCAM_REPLACEMENT_ACTIVATION_ENABLED=false` durante i primi riscontri.
-   Configurare una chiave applicativa dedicata di 32 byte in base64url
-   in `WEBCAM_REPLACEMENT_ROLLBACK_KEY`. Custodirla nella configurazione
-   protetta della Control API e conservarla finché servono le pratiche
-   per le quali è stato cifrato il ripristino.
-4. Aggiornare Facile con l'origin della Control API e la stessa audience.
+4. Aggiornare Facile con l'origin della Control API.
    Verificare le tre nuove installazioni e la quarta procedura. Accertare
    che un'anteprima privata richieda un operatore autorizzato anche con
    UUID e slug noti. Verificare che nessun reload, input Westlake o URL
@@ -88,7 +80,9 @@ reale, da autorizzare separatamente dall'installazione dei componenti.
    HLS nuovo e decodificabile sull'originale e uno snapshot fresco sul servizio
    effettivo. Per snapshot pubblici disattivati usa la lettura e il rendering
    privati dell'originale. Il registro conserva l'esito e vengono rimossi
-   l'istanza privata, le prove di banco e la relativa prenotazione locale.
+   l'istanza privata, il record Directus di collaudo, le prove di banco e la
+   relativa prenotazione locale. Il record di ripristino resta privato per
+   consentire il ritorno alla configurazione precedente.
    Anteprime e clip non persistono. L'identità VPN promossa resta assegnata.
    Dopo una prenotazione, la pratica richiede che quel profilo venga
    trasferito. Se si cambia apparato dopo averlo configurato, occorre

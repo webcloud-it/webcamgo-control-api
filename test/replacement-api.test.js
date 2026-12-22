@@ -10,7 +10,6 @@ const {test} = require('node:test')
 const express = require('express')
 const {Cam} = require('onvif')
 const {Pool} = require('pg')
-const {requiredScopes} = require('express-oauth2-jwt-bearer')
 const sharp = require('sharp')
 const {replacementRouter, operatorAuthorization} = require('../replacement-api')
 const {makeProbes, allowedAddresses} = require('../replacement-probes')
@@ -36,7 +35,7 @@ function token(issuer, claims = {}) {
   const header = encode({alg: 'RS256', kid: 'local-fixture', typ: 'JWT'})
   const payload = encode({
     aud: audience, iss: issuer, sub: 'auth0|fixture-operator', iat, exp: iat + 120,
-    scope: 'manage:webcam-replacements', ...claims,
+    'https://webcloud.it/jwt/claims': {roles: ['admin']}, ...claims,
   })
   return `${header}.${payload}.${sign('sha256', Buffer.from(`${header}.${payload}`), privateKey).toString('base64url')}`
 }
@@ -66,7 +65,6 @@ test('only an authorized nominative operator can fetch media by private UUID', a
       return {rows: args?.[0] === id ? [status] : []}
     }},
     authorize: operatorAuthorization({issuer, jwksUri: `${issuer}/keys`, audience}),
-    authorizeActivation: requiredScopes('activate:webcam-replacements'),
     probes: {preview: async (connection, password, expectedSerial, kind) => {
       previewCalls++
       assert.equal(connection.host, '192.0.2.10')
@@ -83,7 +81,7 @@ test('only an authorized nominative operator can fetch media by private UUID', a
   for (const kind of ['video', 'snapshot']) {
     assert.equal((await post(root, privatePath + kind, payload)).status, 401)
     assert.equal((await post(root, privatePath + kind, payload, undefined, {'x-api-key': 'legacy-key'})).status, 401)
-    assert.equal((await post(root, privatePath + kind, payload, token(issuer, {scope: ''}))).status, 403)
+    assert.equal((await post(root, privatePath + kind, payload, token(issuer, {'https://webcloud.it/jwt/claims': {roles: ['user']}}))).status, 403)
     assert.equal((await post(root, privatePath + kind, payload, token(issuer, {aud: 'another-api'}))).status, 401)
     assert.equal((await post(root, privatePath + kind, payload, token(issuer, {sub: 'machine@clients'}))).status, 403)
     assert.equal((await post(root, `${privatePath}${kind}?access_token=${operator}`, payload)).status, 401)
@@ -100,9 +98,7 @@ test('only an authorized nominative operator can fetch media by private UUID', a
     assert.match(await response.text(), /^fixture/)
   }
   const activationPath = `/v1/replacements/${id}/activate`
-  assert.equal((await post(root, activationPath, {installed: true}, operator)).status, 403)
-  const activationToken = token(issuer, {scope: 'manage:webcam-replacements activate:webcam-replacements'})
-  assert.equal((await post(root, activationPath, {installed: true}, activationToken)).status, 409)
+  assert.equal((await post(root, activationPath, {installed: true}, operator)).status, 409)
 })
 
 test('connectivity and snapshot go to the configured endpoint and never use an advertised host', async t => {
@@ -193,7 +189,6 @@ test('creates and resumes a private instance against the disposable PostgreSQL s
   const operator = token(issuer)
   app.use('/v1/replacements', replacementRouter({
     db, authorize: operatorAuthorization({issuer, jwksUri: `${issuer}/keys`, audience}),
-    authorizeActivation: requiredScopes('activate:webcam-replacements'),
     probes: {
       validate() {},
       inspect: async () => ({serial_number: 'HTTP-FIXTURE', model_number: 'Mockup Model',

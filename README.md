@@ -22,8 +22,9 @@ vista `webcam_replacement.status`.
 - `activate` è il comando di conferma. Ripete i controlli sui conflitti, aggiorna
   in una transazione i campi tecnici della webcam originale e la lascia in
   attesa del riscontro sui servizi attivi. Dettagli o accesso condivisi bloccano
-  l'operazione. Le credenziali precedenti necessarie al ripristino vengono
-  cifrate dalla Control API soltanto a partire dall'attivazione.
+  l'operazione. Facile scrive le credenziali nuove con Directus. La transazione
+  Hasura riceve l'ID e la versione del record temporaneo e conserva l'ID
+  dell'accesso originale. Il record di ripristino rimane senza associazioni al catalogo.
 - `complete` richiede la prova `live` di streaming e snapshot sull'originale
   e poi rimuove l'istanza privata e le sue prove. Conserva l'esito finale e il
   registro per `rollback`. `discard_test` libera una bozza annullata o la
@@ -34,31 +35,28 @@ vista `webcam_replacement.status`.
 ### API per Facile
 
 Applicare anche `sql/webcam-replacement-vpn-reservations.sql` e
-`sql/webcam-replacement-cutover.sql` nell'ambiente di test. Le migrazioni mantengono lo schema privato. Il backend richiede un ruolo
-PostgreSQL dedicato con accesso allo schema e alle operazioni di catalogo
-necessarie, mentre i servizi pubblici conservano i permessi esistenti.
+`sql/webcam-replacement-cutover.sql` nell'ambiente di test. Le migrazioni
+mantengono privato lo schema. La Control API usa il collegamento Hasura esistente.
 
-`/v1/replacements` richiede un bearer nominativo Auth0 per il destinatario
-dell'API e lo scope `manage:webcam-replacements`. L'attivazione richiede
-anche `activate:webcam-replacements` ed è disabilitata di default.
+`/v1/replacements` verifica il token nominativo di Facile e il ruolo
+amministrativo già previsto dal modulo WebcamGo. L'attivazione resta disabilitata
+di default e richiede la conferma esplicita dell'installazione in sito.
 
 | Variabile | Funzione |
 | --- | --- |
-| `WEBCAM_REPLACEMENT_ISSUER`, `WEBCAM_REPLACEMENT_AUDIENCE` | Identità e destinatario Auth0 |
-| `WEBCAM_REPLACEMENT_DATABASE_URL` | Connessione del backend allo schema privato |
+| `WEBCAM_REPLACEMENT_ISSUER`, `WEBCAM_REPLACEMENT_FACILE_CLIENT_ID` | Emittente e client Auth0 già in uso da Facile |
+| `WEBCAMGO_API_ENDPOINT`, `WEBCAMGO_API_SECRET` | Connessione Hasura già in uso dalla Control API |
 | `WEBCAM_REPLACEMENT_PROBE_CIDRS` | CIDR IPv4 degli apparati raggiungibili dal backend |
-| `WEBCAM_REPLACEMENT_LAB_CIDRS`, `WEBCAM_REPLACEMENT_SITE_CIDRS` | Reti distinte per gli endpoint camera in ufficio e sul posto |
+| `WEBCAM_REPLACEMENT_LAB_CIDRS`, `WEBCAM_REPLACEMENT_SITE_CIDRS` | Separazione aggiuntiva quando esistono reti di ufficio e sito distinte |
 | `WEBCAM_REPLACEMENT_VPN_CIDRS`, `WEBCAM_REPLACEMENT_ROUTER_PORT` | Rete VPN e porta REST MikroTik |
 | `WEBCAM_REPLACEMENT_FFMPEG` | Binario per decodificare l'RTSP, predefinito `ffmpeg` |
 | `WEBCAM_REPLACEMENT_ENCODERS`, `WEBCAM_REPLACEMENT_ENCODER_TOKEN` | Origin interni e token di ricarica Westlake |
 | `WEBCAM_REPLACEMENT_ACTIVATION_ENABLED` | Abilitazione esplicita dopo il preflight |
-| `WEBCAM_REPLACEMENT_ROLLBACK_KEY` | Chiave applicativa di 32 byte in base64url, conservata sul server Control API per il ripristino |
 
-Il frontend usa `VITE_WEBCAM_REPLACEMENT_API` (base senza `/v1`) e
-`VITE_WEBCAM_REPLACEMENT_AUDIENCE` (stesso destinatario del backend).
+Il frontend usa `VITE_WEBCAM_REPLACEMENT_API` (base senza `/v1`).
 
 Il runtime delle sonde deve avere egress limitato alle reti degli apparati
-e accesso all'emittente Auth0 e al database. L'allowlist applicativa valida
+e accesso all'emittente Auth0 e ad Hasura. L'allowlist applicativa valida
 la destinazione iniziale. La rete di prova deve essere raggiungibile dalla
 Control API. Le credenziali inserite per il collaudo viaggiano nel corpo
 delle richieste protette e vanno reinserite dopo un ricaricamento. Gli

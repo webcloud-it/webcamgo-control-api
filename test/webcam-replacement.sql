@@ -22,7 +22,7 @@ CREATE TABLE public.webcam_software (
   UNIQUE (webcam_models_id, firmware_version)
 );
 CREATE TABLE public.webcam_access (
-  id uuid PRIMARY KEY,
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   host text, http_port integer, rtsp_port integer, url_rtsp text,
   "user" text, password text, private_ip text, gateway_ip text, public_static_ip text,
   vpn boolean, mikrotik_vpn_ip text, mikrotik_winbox_port integer,
@@ -183,11 +183,13 @@ BEGIN
     OR (SELECT count(*) FROM public.webcam_hardware) <> 1
   THEN RAISE EXCEPTION 'Preparation altered the operational catalog'; END IF;
 
+  INSERT INTO public.webcam_access (id, host, http_port, rtsp_port, "user", password, mikrotik_password) VALUES
+    (test_id, 'replacement-' || test_id::text || '.invalid', 80, 554, 'replacement', 'synthetic-new-camera', 'synthetic-new-router');
   PERFORM webcam_replacement.record_probe(test_id, revision, 'lab', 'wrong-serial', check_lab);
   PERFORM webcam_replacement.record_probe(test_id, revision, 'site', 'NEW-200', check_lab);
   PERFORM pg_temp.expect_error(format(
     'SELECT webcam_replacement.activate(%L, %s, %L, %L, %L)',
-    test_id, revision, 'operator', 'synthetic-new-camera', 'synthetic-new-router'
+    test_id, revision, 'operator', test_id, (SELECT version FROM webcam_replacement.staged_access(test_id))
   ), 'lab and site checks are required');
   PERFORM webcam_replacement.record_probe(test_id, revision, 'lab', 'NEW-200', check_lab);
   PERFORM webcam_replacement.record_probe(test_id, revision, 'site', 'NEW-200', check_lab || check_vpn);
@@ -195,7 +197,7 @@ BEGIN
   WHERE instance_id = test_id AND phase = 'site';
   PERFORM pg_temp.expect_error(format(
     'SELECT webcam_replacement.activate(%L, %s, %L, %L, %L)',
-    test_id, revision, 'operator', 'synthetic-new-camera', 'synthetic-new-router'
+    test_id, revision, 'operator', test_id, (SELECT version FROM webcam_replacement.staged_access(test_id))
   ), 'lab and site checks are required');
   revision := webcam_replacement.configure_test(
     test_id, revision, lab, target, hardware, 'fixture/camera', 'fixture/router', profile
@@ -210,29 +212,29 @@ BEGIN
   UPDATE public.webcam_details SET webcam_access_id = access_old WHERE id = details_second;
   PERFORM pg_temp.expect_error(format(
     'SELECT webcam_replacement.activate(%L, %s, %L, %L, %L)',
-    test_id, revision, 'operator', 'synthetic-new-camera', 'synthetic-new-router'
+    test_id, revision, 'operator', test_id, (SELECT version FROM webcam_replacement.staged_access(test_id))
   ), 'details or access are shared');
   UPDATE public.webcam_details SET webcam_access_id = access_second WHERE id = details_second;
   UPDATE public.webcam_access SET rtsp_port = 8554 WHERE id = access_old;
   PERFORM pg_temp.expect_error(format(
     'SELECT webcam_replacement.activate(%L, %s, %L, %L, %L)',
-    test_id, revision, 'operator', 'synthetic-new-camera', 'synthetic-new-router'
+    test_id, revision, 'operator', test_id, (SELECT version FROM webcam_replacement.staged_access(test_id))
   ), 'technical configuration changed');
   UPDATE public.webcam_access SET rtsp_port = 554 WHERE id = access_old;
 
   UPDATE public.webcam_software SET onvif_version = 'different' WHERE id = software_new;
   PERFORM pg_temp.expect_error(format(
     'SELECT webcam_replacement.activate(%L, %s, %L, %L, %L)',
-    test_id, revision, 'operator', 'synthetic-new-camera', 'synthetic-new-router'
+    test_id, revision, 'operator', test_id, (SELECT version FROM webcam_replacement.staged_access(test_id))
   ), 'ONVIF version conflicts');
   IF (SELECT count(*) FROM public.webcam_hardware) <> 1 THEN
     RAISE EXCEPTION 'Failed activation left new hardware behind';
   END IF;
   UPDATE public.webcam_software SET onvif_version = '2.6' WHERE id = software_new;
 
-  IF webcam_replacement.activate(test_id, revision, 'operator', 'synthetic-new-camera', 'synthetic-new-router')
+  IF webcam_replacement.activate(test_id, revision, 'operator', test_id, (SELECT version FROM webcam_replacement.staged_access(test_id)))
     <> 'awaiting_live_checks' THEN RAISE EXCEPTION 'Wrong activation state'; END IF;
-  PERFORM webcam_replacement.activate(test_id, revision, 'operator', 'synthetic-new-camera', 'synthetic-new-router');
+  PERFORM webcam_replacement.activate(test_id, revision, 'operator', test_id, (SELECT version FROM webcam_replacement.staged_access(test_id)));
   IF EXISTS (SELECT 1 FROM webcam_replacement.operations o WHERE o.id = test_id
     AND (o.original->'access' ?| ARRAY['password', 'mikrotik_password'])) THEN
     RAISE EXCEPTION 'Activation retained plaintext rollback credentials';
@@ -269,12 +271,8 @@ BEGIN
     OR NOT EXISTS (SELECT 1 FROM webcam_replacement.operations WHERE id = test_id
       AND live_checks->'checks' = '{"stream":true,"snapshot":true}')
   THEN RAISE EXCEPTION 'Verified temporary instance was not removed'; END IF;
-  PERFORM pg_temp.expect_error(format(
-    'SELECT webcam_replacement.rollback(%L, %L, %L, %L)',
-    test_id, 'operator', 'incorrect-fixture', 'synthetic-router-password'
-  ), 'does not match the rollback credentials');
-  PERFORM webcam_replacement.rollback(test_id, 'operator', 'synthetic-old-password', 'synthetic-router-password');
-  PERFORM webcam_replacement.rollback(test_id, 'operator', 'synthetic-old-password', 'synthetic-router-password');
+  PERFORM webcam_replacement.rollback(test_id, 'operator');
+  PERFORM webcam_replacement.rollback(test_id, 'operator');
   IF webcam_replacement.configuration(original_id) IS DISTINCT FROM original THEN
     RAISE EXCEPTION 'Rollback did not restore the original technical configuration';
   END IF;
@@ -284,12 +282,15 @@ BEGIN
   revision := webcam_replacement.configure_test(test_reuse, 0, lab, target, hardware, 'fixture/camera');
   PERFORM webcam_replacement.record_probe(test_reuse, revision, 'lab', 'NEW-200', check_lab);
   PERFORM webcam_replacement.record_probe(test_reuse, revision, 'site', 'NEW-200', check_lab || check_vpn);
-  PERFORM webcam_replacement.activate(test_reuse, revision, 'operator', 'synthetic-new-camera');
+  INSERT INTO public.webcam_access (id, host, http_port, rtsp_port, "user", password) VALUES
+    (test_reuse, 'replacement-' || test_reuse::text || '.invalid', 80, 554, 'replacement', 'synthetic-new-camera');
+  PERFORM webcam_replacement.activate(test_reuse, revision, 'operator', test_reuse,
+    (SELECT version FROM webcam_replacement.staged_access(test_reuse)));
   IF NOT EXISTS (SELECT 1 FROM public.webcam_access
     WHERE id = access_old AND host = '198.51.100.10' AND mikrotik_vpn_cert = 'fixture-old'
       AND mikrotik_password = 'synthetic-router-password'
   ) THEN RAISE EXCEPTION 'Reused MikroTik credentials and endpoint were changed'; END IF;
-  PERFORM webcam_replacement.rollback(test_reuse, 'operator', 'synthetic-old-password', 'synthetic-router-password');
+  PERFORM webcam_replacement.rollback(test_reuse, 'operator');
   PERFORM webcam_replacement.discard_test(test_reuse, 'operator');
 
   test_id := gen_random_uuid();
@@ -297,11 +298,14 @@ BEGIN
   revision := webcam_replacement.configure_test(test_id, 0, lab, lab, hardware, 'fixture/camera');
   PERFORM webcam_replacement.record_probe(test_id, revision, 'lab', 'NEW-200', check_lab);
   PERFORM webcam_replacement.record_probe(test_id, revision, 'site', 'NEW-200', check_lab);
-  PERFORM webcam_replacement.activate(test_id, revision, 'operator', 'synthetic-new-camera');
+  INSERT INTO public.webcam_access (id, host, http_port, rtsp_port, "user", password) VALUES
+    (test_id, 'replacement-' || test_id::text || '.invalid', 80, 554, 'replacement', 'synthetic-new-camera');
+  PERFORM webcam_replacement.activate(test_id, revision, 'operator', test_id,
+    (SELECT version FROM webcam_replacement.staged_access(test_id)));
   IF NOT EXISTS (SELECT 1 FROM public.webcam_access
     WHERE id = access_old AND vpn IS FALSE AND mikrotik_vpn_cert IS NULL AND mikrotik_password IS NULL
   ) THEN RAISE EXCEPTION 'Direct connection still has VPN configuration'; END IF;
-  PERFORM webcam_replacement.rollback(test_id, 'operator', 'synthetic-old-password', 'synthetic-router-password');
+  PERFORM webcam_replacement.rollback(test_id, 'operator');
   PERFORM webcam_replacement.discard_test(test_id, 'operator');
   RAISE NOTICE 'Webcam replacement lifecycle verified';
 END;

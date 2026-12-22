@@ -10,6 +10,7 @@ CREATE TABLE webcam_replacement.operations (
     CHECK (state IN ('preparing', 'awaiting_live_checks', 'completed', 'rolled_back', 'cancelled')),
   original jsonb NOT NULL,
   original_revision bytea NOT NULL,
+  previous_access_id uuid,
   applied_revision bytea,
   created_by text NOT NULL CHECK (btrim(created_by) <> ''),
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -400,9 +401,18 @@ BEGIN
 END;
 $$;
 
+CREATE FUNCTION webcam_replacement.staged_access(p_id uuid)
+RETURNS TABLE (password text, router_password text, version text)
+LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
+  SELECT a.password, a.mikrotik_password, a.xmin::text
+  FROM public.webcam_access a
+  JOIN webcam_replacement.test_instances t ON t.id = a.id
+  WHERE a.id = p_id AND a.host = 'replacement-' || p_id::text || '.invalid'
+    AND NOT EXISTS (SELECT 1 FROM public.webcam_details d WHERE d.webcam_access_id = a.id)
+$$;
+
 CREATE FUNCTION webcam_replacement.activate(
-  p_id uuid, p_revision integer, p_actor text, p_camera_password text, p_router_password text DEFAULT NULL,
-  p_backup_revision bytea DEFAULT NULL
+  p_id uuid, p_revision integer, p_actor text, p_access_id uuid, p_access_version text
 )
 RETURNS text LANGUAGE plpgsql SET search_path = pg_catalog SET lock_timeout = '3s' AS $$
 DECLARE
@@ -414,11 +424,13 @@ DECLARE
   original_config jsonb;
   proposed_access jsonb;
   next_config jsonb;
+  staged record;
+  backup_id uuid;
+  router_password text;
 BEGIN
   SELECT * INTO STRICT operation FROM webcam_replacement.operations WHERE id = p_id FOR UPDATE;
   IF operation.state IN ('awaiting_live_checks', 'completed') THEN RETURN operation.state; END IF;
-  IF operation.state <> 'preparing' OR nullif(btrim(p_actor), '') IS NULL
-    OR nullif(p_camera_password, '') IS NULL THEN
+  IF operation.state <> 'preparing' OR nullif(btrim(p_actor), '') IS NULL OR p_access_id IS DISTINCT FROM p_id THEN
     RAISE EXCEPTION 'Invalid activation';
   END IF;
   PERFORM pg_advisory_xact_lock(174931, 1);
@@ -433,9 +445,12 @@ BEGIN
   -- Serialize the final conflict check with writes from legacy catalog clients.
   LOCK TABLE public.webcams2, public.webcam_details, public.webcam_access,
     public.webcam_hardware, public.webcam_software IN SHARE ROW EXCLUSIVE MODE;
+  SELECT * INTO staged FROM webcam_replacement.staged_access(p_access_id);
+  IF NOT FOUND OR staged.version IS DISTINCT FROM p_access_version OR nullif(staged.password, '') IS NULL THEN
+    RAISE EXCEPTION 'Staged access missing or changed since verification';
+  END IF;
   original_config := webcam_replacement.configuration(operation.webcam_id);
-  IF sha256(convert_to(original_config::text, 'UTF8')) IS DISTINCT FROM operation.original_revision
-    OR p_backup_revision IS NOT NULL AND p_backup_revision IS DISTINCT FROM operation.original_revision THEN
+  IF sha256(convert_to(original_config::text, 'UTF8')) IS DISTINCT FROM operation.original_revision THEN
     RAISE EXCEPTION 'Original technical configuration changed';
   END IF;
   PERFORM webcam_replacement.assert_exclusive(operation.original);
@@ -474,22 +489,23 @@ BEGIN
     RETURNING * INTO software;
   END IF;
 
-  IF (instance.target->>'vpn')::boolean AND p_router_password IS NULL THEN
+  router_password := staged.router_password;
+  IF (instance.target->>'vpn')::boolean AND router_password IS NULL THEN
     IF instance.target->>'mikrotik_vpn_cert' IS DISTINCT FROM operation.original->'access'->>'mikrotik_vpn_cert'
       OR instance.target->>'mikrotik_vpn_ip' IS DISTINCT FROM operation.original->'access'->>'mikrotik_vpn_ip'
       OR instance.target->>'mikrotik_user' IS DISTINCT FROM operation.original->'access'->>'mikrotik_user'
     THEN
       RAISE EXCEPTION 'Credentials required for the new MikroTik';
     END IF;
-    p_router_password := original_config->'access'->>'mikrotik_password';
+    router_password := original_config->'access'->>'mikrotik_password';
   END IF;
-  IF (instance.target->>'vpn')::boolean AND nullif(p_router_password, '') IS NULL THEN
+  IF (instance.target->>'vpn')::boolean AND nullif(router_password, '') IS NULL THEN
     RAISE EXCEPTION 'Missing MikroTik credentials';
   END IF;
   proposed_access := webcam_replacement.connection(jsonb_populate_record(
     NULL::public.webcam_access, instance.target || jsonb_build_object(
-      'password', p_camera_password,
-      'mikrotik_password', CASE WHEN (instance.target->>'vpn')::boolean THEN p_router_password END
+      'password', staged.password,
+      'mikrotik_password', CASE WHEN (instance.target->>'vpn')::boolean THEN router_password END
     )
   ));
   -- Preserve optional network metadata unless the reviewed target explicitly changes it.
@@ -501,8 +517,16 @@ BEGIN
   next_config := operation.original || instance.profiles || jsonb_build_object(
     'hardware_id', hardware.id, 'software_id', software.id, 'access', proposed_access
   );
-  PERFORM webcam_replacement.write_configuration(next_config);
-  UPDATE webcam_replacement.operations SET state = 'awaiting_live_checks',
+  BEGIN
+    INSERT INTO public.webcam_access (host, http_port, rtsp_port, "user", password, mikrotik_password)
+    VALUES ('replacement-backup-' || p_id::text || '.invalid', 80, 554, 'replacement',
+      original_config->'access'->>'password', original_config->'access'->>'mikrotik_password')
+    RETURNING id INTO backup_id;
+    PERFORM webcam_replacement.write_configuration(next_config);
+  EXCEPTION WHEN OTHERS THEN
+    RAISE EXCEPTION USING ERRCODE = SQLSTATE, MESSAGE = 'Could not apply the replacement access';
+  END;
+  UPDATE webcam_replacement.operations SET state = 'awaiting_live_checks', previous_access_id = backup_id,
     activated_by = p_actor, applied_revision =
       sha256(convert_to(webcam_replacement.configuration(operation.webcam_id)::text, 'UTF8'))
   WHERE id = p_id;
@@ -527,8 +551,11 @@ BEGIN
   THEN
     RAISE EXCEPTION 'Successful checks on the active configuration are required before cleanup';
   END IF;
+  DELETE FROM public.webcam_access a WHERE a.id = p_id AND a.host = 'replacement-' || p_id::text || '.invalid'
+    AND NOT EXISTS (SELECT 1 FROM public.webcam_details d WHERE d.webcam_access_id = a.id);
   UPDATE webcam_replacement.operations
-  SET state = 'completed', completed_by = p_actor, completed_at = clock_timestamp(), live_checks = (
+  SET state = 'completed', completed_by = p_actor,
+    completed_at = clock_timestamp(), live_checks = (
     SELECT jsonb_build_object('checks', checks, 'serial', serial, 'checked_at', checked_at)
     FROM webcam_replacement.probes WHERE instance_id = p_id AND phase = 'live'
   )
@@ -538,14 +565,13 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION webcam_replacement.rollback(
-  p_id uuid, p_actor text, p_camera_password text, p_router_password text
-)
+CREATE FUNCTION webcam_replacement.rollback(p_id uuid, p_actor text)
 RETURNS text LANGUAGE plpgsql SET search_path = pg_catalog SET lock_timeout = '3s' AS $$
 DECLARE
   operation webcam_replacement.operations;
   active_config jsonb;
   original_config jsonb;
+  previous public.webcam_access;
 BEGIN
   SELECT * INTO STRICT operation FROM webcam_replacement.operations WHERE id = p_id FOR UPDATE;
   IF operation.state = 'rolled_back' THEN RETURN operation.state; END IF;
@@ -559,8 +585,11 @@ BEGIN
   IF sha256(convert_to(active_config::text, 'UTF8')) IS DISTINCT FROM operation.applied_revision THEN
     RAISE EXCEPTION 'Active technical configuration changed after activation';
   END IF;
+  SELECT * INTO STRICT previous FROM public.webcam_access WHERE id = operation.previous_access_id
+    AND host = 'replacement-backup-' || p_id::text || '.invalid'
+    AND NOT EXISTS (SELECT 1 FROM public.webcam_details WHERE webcam_access_id = operation.previous_access_id);
   original_config := jsonb_set(operation.original, '{access}', operation.original->'access' ||
-    jsonb_build_object('password', p_camera_password, 'mikrotik_password', p_router_password));
+    jsonb_build_object('password', previous.password, 'mikrotik_password', previous.mikrotik_password));
   IF sha256(convert_to(original_config::text, 'UTF8')) IS DISTINCT FROM operation.original_revision THEN
     RAISE EXCEPTION 'Previous technical configuration does not match the rollback credentials';
   END IF;
@@ -593,8 +622,14 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'Previous hardware has been reassigned';
   END IF;
-  PERFORM webcam_replacement.write_configuration(original_config);
-  UPDATE webcam_replacement.operations SET state = 'rolled_back', rolled_back_by = p_actor WHERE id = p_id;
+  BEGIN
+    PERFORM webcam_replacement.write_configuration(original_config);
+  EXCEPTION WHEN OTHERS THEN
+    RAISE EXCEPTION USING ERRCODE = SQLSTATE, MESSAGE = 'Could not restore the previous access';
+  END;
+  DELETE FROM public.webcam_access WHERE id = previous.id;
+  UPDATE webcam_replacement.operations
+  SET state = 'rolled_back', previous_access_id = NULL, rolled_back_by = p_actor WHERE id = p_id;
   RETURN 'rolled_back';
 END;
 $$;
@@ -609,6 +644,8 @@ BEGIN
     OR nullif(btrim(p_actor), '') IS NULL THEN
     RAISE EXCEPTION 'Cannot discard an active replacement';
   END IF;
+  DELETE FROM public.webcam_access a WHERE a.id = p_id AND a.host = 'replacement-' || p_id::text || '.invalid'
+    AND NOT EXISTS (SELECT 1 FROM public.webcam_details d WHERE d.webcam_access_id = a.id);
   DELETE FROM webcam_replacement.test_instances WHERE id = p_id;
   IF operation.state = 'preparing' THEN
     UPDATE webcam_replacement.operations SET state = 'cancelled' WHERE id = p_id;
