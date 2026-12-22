@@ -214,9 +214,6 @@ test('creates and resumes a private instance against the disposable PostgreSQL s
   assert.equal(row.test_slug, 'fixture-test')
   assert.notEqual(row.id, original.id)
   assert.equal((await db.query('SELECT id FROM public.webcams2 WHERE slug = $1', [row.test_slug])).rowCount, 0)
-  assert.equal((await post(root, `/v1/replacements/${row.id}/reserve-vpn`, {
-    deviceName: 'wgo-m300', vpnProfile: 'wgo-m300.vpn-certs.webcamgo.com',
-  }, operator)).status, 200)
   const address = {host: '192.0.2.86', http_port: 80, rtsp_port: 554, user: 'operator', url_rtsp: '', vpn: false}
   const path = `/v1/replacements/${row.id}`
   const response = await fetch(root + path, {method: 'PUT', headers: {

@@ -33,8 +33,8 @@ vista `webcam_replacement.status`.
 
 ### API per Facile
 
-Applicare anche `sql/webcam-replacement-vpn-reservations.sql` nell'ambiente di
-test. Le migrazioni mantengono lo schema privato. Il backend richiede un ruolo
+Applicare anche `sql/webcam-replacement-vpn-reservations.sql` e
+`sql/webcam-replacement-cutover.sql` nell'ambiente di test. Le migrazioni mantengono lo schema privato. Il backend richiede un ruolo
 PostgreSQL dedicato con accesso allo schema e alle operazioni di catalogo
 necessarie, mentre i servizi pubblici conservano i permessi esistenti.
 
@@ -47,9 +47,11 @@ anche `activate:webcam-replacements` ed è disabilitata di default.
 | `WEBCAM_REPLACEMENT_ISSUER`, `WEBCAM_REPLACEMENT_AUDIENCE` | Identità e destinatario Auth0 |
 | `WEBCAM_REPLACEMENT_DATABASE_URL` | Connessione del backend allo schema privato |
 | `WEBCAM_REPLACEMENT_PROBE_CIDRS` | CIDR IPv4 degli apparati raggiungibili dal backend |
+| `WEBCAM_REPLACEMENT_LAB_CIDRS`, `WEBCAM_REPLACEMENT_SITE_CIDRS` | Reti distinte per gli endpoint camera in ufficio e sul posto |
 | `WEBCAM_REPLACEMENT_VPN_CIDRS`, `WEBCAM_REPLACEMENT_ROUTER_PORT` | Rete VPN e porta REST MikroTik |
 | `WEBCAM_REPLACEMENT_FFMPEG` | Binario per decodificare l'RTSP, predefinito `ffmpeg` |
-| `WEBCAM_REPLACEMENT_ACTIVATION_ENABLED` | Abilitazione esplicita, dopo integrazione Westlake |
+| `WEBCAM_REPLACEMENT_ENCODERS`, `WEBCAM_REPLACEMENT_ENCODER_TOKEN` | Origin interni e token di ricarica Westlake |
+| `WEBCAM_REPLACEMENT_ACTIVATION_ENABLED` | Abilitazione esplicita dopo il preflight |
 
 Il frontend usa `VITE_WEBCAM_REPLACEMENT_API` (base senza `/v1`) e
 `VITE_WEBCAM_REPLACEMENT_AUDIENCE` (stesso destinatario del backend).
@@ -64,9 +66,10 @@ esiti e la configurazione sono persistenti.
 L'anteprima RTSP decodifica un campione di quattro secondi. JPEG e MP4 vengono
 restituiti direttamente in una risposta privata con `no-store`. Facile usa URL
 blob e li revoca alla chiusura dell'anteprima o al cambio di pratica. I servizi
-pubblici non ricevono righe o file di collaudo. Il recupero dei servizi attivi
-dopo l'attivazione e la chiusura delle risorse esterne restano a carico
-dell'integrazione Westlake prima di invocare `complete`.
+pubblici non ricevono righe o file di collaudo. Il worker persistente ricarica
+Westlake e chiama `complete` dopo riscontri positivi di streaming e snapshot
+sull'originale. Il [piano di rilascio](ops/webcam-replacement-release.md)
+documenta i preflight, i servizi coinvolti e il ripristino.
 
 Il test usa uno schema sintetico. Eseguirlo con `psql -X -d <db-di-test-vuoto> -f test/webcam-replacement.sql`
 su un database locale usa e getta. Il test copre le tre topologie, l'isolamento,

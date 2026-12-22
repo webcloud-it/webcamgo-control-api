@@ -44,11 +44,15 @@ CREATE TABLE public.webcams2 (
 );
 CREATE TABLE public.webcam_status_logs (webcam_id uuid REFERENCES public.webcams2, status text);
 CREATE TABLE public.webcam_downtime_schedules (webcam_id uuid REFERENCES public.webcams2, name text);
-CREATE TABLE public.encoders_webcams (webcams_id uuid REFERENCES public.webcams2, encoder text);
+CREATE TABLE public.encoders (id uuid PRIMARY KEY, hostname text);
+CREATE TABLE public.encoders_webcams (
+  webcams_id uuid REFERENCES public.webcams2, encoder text, encoders_id uuid REFERENCES public.encoders
+);
 CREATE TABLE public.streamers_webcams (webcams_id uuid REFERENCES public.webcams2, streamer text);
 
 \ir ../sql/webcam-replacement.sql
 \ir ../sql/webcam-replacement-vpn-reservations.sql
+\ir ../sql/webcam-replacement-cutover.sql
 
 -- A deliberately restricted role has only the same public catalog read.
 DO $$
@@ -95,6 +99,7 @@ DECLARE
   test_id uuid := gen_random_uuid();
   test_other uuid := gen_random_uuid();
   test_reuse uuid := gen_random_uuid();
+  encoder_id uuid := gen_random_uuid();
   original jsonb;
   original_public_details jsonb;
   alternative_profile uuid := gen_random_uuid();
@@ -131,7 +136,9 @@ BEGIN
     (second_id, 'second', 'Other webcam with shared software', details_second);
   INSERT INTO public.webcam_status_logs VALUES (original_id, 'up');
   INSERT INTO public.webcam_downtime_schedules VALUES (original_id, 'Night');
-  INSERT INTO public.encoders_webcams VALUES (original_id, 'encoder');
+  INSERT INTO public.encoders VALUES (encoder_id, 'fixture-encoder');
+  INSERT INTO public.encoders_webcams VALUES
+    (original_id, 'encoder', encoder_id), (second_id, 'encoder', encoder_id);
   INSERT INTO public.streamers_webcams VALUES (original_id, 'streamer');
   original := webcam_replacement.configuration(original_id);
   SELECT to_jsonb(d) INTO original_public_details FROM public.webcam_details d WHERE id = details_old;

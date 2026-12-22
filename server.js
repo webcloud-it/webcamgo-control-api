@@ -71,6 +71,7 @@ mountReplacementApi(app, {
   connect: options => connectOnvif({...options, preserveAddress: true}),
   tcpPing,
   fetchCamera: fetchWithBasicOrDigest,
+  renderMaskedSnapshot,
 })
 app.use(requireApiKey)
 
@@ -1562,6 +1563,29 @@ app.get('/v1/leash/:slug', async (req, res) => {
   }
 })
 
+function requestMaskedSnapshot(slug, image, width, height, token, signal) {
+  return fetch('https://leash.cloud.webcamgo.com/render', {
+    method: 'POST',
+    headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'},
+    signal,
+    body: JSON.stringify({
+      slug, datetime: new Date().toISOString(), width, height, imageBase64: image.toString('base64'),
+    }),
+  })
+}
+
+async function renderMaskedSnapshot(slug, image) {
+  const token = process.env.LEASH_TOKEN
+  const {width, height} = await sharp(image).metadata()
+  if (!token || !width || !height) throw new Error('Masked snapshot service is unavailable')
+  const response = await requestMaskedSnapshot(slug, image, width, height, token, AbortSignal.timeout(10000))
+  if (!response.ok) {
+    await response.body?.cancel()
+    throw new Error('Masked snapshot service failed')
+  }
+  return Buffer.from(await response.arrayBuffer())
+}
+
 app.post('/v1/webcams/:id/snapshot/force-masked', async (req, res) => {
   try {
     const {ip, port = 80, user, pass, slug} = req.body || {}
@@ -1617,30 +1641,13 @@ app.post('/v1/webcams/:id/snapshot/force-masked', async (req, res) => {
       })
     }
 
-    const imageBase64 = rawBuf.toString('base64')
-
     // 2) chiama leash /render
     const leashToken = process.env.LEASH_TOKEN
     if (!leashToken) {
       return res.status(500).json({ok: false, error: 'misconfig', message: 'LEASH_TOKEN mancante'})
     }
 
-    const datetime = new Date().toISOString()
-
-    const leashRes = await fetch(`https://leash.cloud.webcamgo.com/render`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${leashToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        slug,
-        datetime,
-        width,
-        height,
-        imageBase64,
-      }),
-    })
+    const leashRes = await requestMaskedSnapshot(slug, rawBuf, width, height, leashToken)
 
     if (!leashRes.ok) {
       const text = await leashRes.text().catch(() => '')
