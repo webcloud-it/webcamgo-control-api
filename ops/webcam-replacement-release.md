@@ -31,8 +31,12 @@ reale, da autorizzare separatamente dall'installazione dei componenti.
    fino alla verifica finale.
 3. Su una webcam di collaudo autorizzata, verificare che la playlist effettiva
    esponga una sequenza crescente e segmenti nuovi decodificabili.
-   La Control API accetta una playlist di variante sullo stesso origin,
-   segmenti interi MPEG-TS o fMP4 con init separato e rifiuta i redirect.
+   La Control API accetta la variante sullo stesso origin oppure il
+   passaggio attestato da `https://live.webcamgo.com` a
+   `https://s1.cloud.webcamgo.com/webcam/<slug>/video.m3u8`. Init e segmenti
+   dell'edge restano nella directory dello stesso slug. Sono supportati
+   segmenti interi MPEG-TS o fMP4 con init separato. I redirect restano
+   disabilitati per master, variante, init e segmenti.
    Per snapshot abilitati, verificare che `Last-Modified` indichi l'ora di
    aggiornamento dell'oggetto all'origine e che la cadenza rientri nella
    finestra configurata. Se la pubblicazione snapshot è disabilitata,

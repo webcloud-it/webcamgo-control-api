@@ -3,6 +3,9 @@
 const {spawn} = require('node:child_process')
 const sharp = require('sharp')
 
+const webcamgoLiveOrigin = 'https://live.webcamgo.com'
+const webcamgoMediaOrigin = 'https://s1.cloud.webcamgo.com'
+
 function serviceBase(value) {
   const url = new URL(value)
   const local = url.hostname === '127.0.0.1' || url.hostname === 'localhost'
@@ -14,9 +17,31 @@ function serviceBase(value) {
   return url
 }
 
-function sameOriginUrl(value, base) {
+function resourceUrl(value, base) {
   const url = new URL(value, base)
-  if (url.origin !== base.origin || url.username || url.password) throw new Error('Unexpected media origin')
+  if (url.username || url.password || url.hash) throw new Error('Unexpected media origin')
+  return url
+}
+
+function variantUrl(value, master, slug) {
+  const url = resourceUrl(value, master)
+  if (url.origin === master.origin) return url
+  const name = slug && encodeURIComponent(slug)
+  if (name && master.origin === webcamgoLiveOrigin && master.pathname === `/${name}/playlist.m3u8`
+    && url.origin === webcamgoMediaOrigin && url.pathname === `/webcam/${name}/video.m3u8`) return url
+  throw new Error('Unexpected media origin')
+}
+
+function trackUrl(value, playlist, slug, initialization = false) {
+  const url = resourceUrl(value, playlist)
+  if (url.origin !== playlist.origin) throw new Error('Unexpected media origin')
+  if (playlist.origin === webcamgoMediaOrigin) {
+    const directory = slug && `/webcam/${encodeURIComponent(slug)}/`
+    const name = directory && url.pathname.startsWith(directory) && url.pathname.slice(directory.length)
+    if (!name || (initialization ? name !== 'video.fmp4' : !/^v_\d+_\d+_\d+\.fmp4$/.test(name))) {
+      throw new Error('Unexpected WebcamGo media path')
+    }
+  }
   return url
 }
 
@@ -39,14 +64,14 @@ async function mediaBytes(response, maximum) {
   } finally { await reader.cancel().catch(() => {}) }
 }
 
-function parsePlaylist(body, url, onlyVariant = false) {
+function parsePlaylist(body, url, onlyVariant = false, slug) {
   const lines = body.trim().split(/\r?\n/).map(line => line.trim())
   if (lines[0] !== '#EXTM3U') throw new Error('Invalid HLS playlist')
   const variants = lines.flatMap((line, index) => line.startsWith('#EXT-X-STREAM-INF:')
     ? [lines[index + 1]].filter(uri => uri && !uri.startsWith('#')) : [])
   if (variants.length) {
     if (onlyVariant) throw new Error('Nested HLS variants are unavailable')
-    return {variant: sameOriginUrl(variants[0], url)}
+    return {variant: variantUrl(variants[0], url, slug)}
   }
   const header = lines.find(line => line.startsWith('#EXT-X-MEDIA-SEQUENCE:'))
   const firstSequence = header ? Number(header.split(':')[1]) : 0
@@ -59,11 +84,11 @@ function parsePlaylist(body, url, onlyVariant = false) {
   for (const line of lines) {
     if (line.startsWith('#EXT-X-MAP:')) {
       const uri = /\bURI="([^"]+)"/.exec(line)?.[1]
-      currentMap = uri ? sameOriginUrl(uri, url) : undefined
+      currentMap = uri ? trackUrl(uri, url, slug, true) : undefined
     } else if (line.startsWith('#EXTINF:')) {
       pendingDuration = true
     } else if (pendingDuration && line && !line.startsWith('#')) {
-      const segment = sameOriginUrl(line, url)
+      const segment = trackUrl(line, url, slug)
       segments.push({sequence: firstSequence + segments.length, url: segment, map: currentMap})
       pendingDuration = false
     }
@@ -116,10 +141,10 @@ function makeLiveMedia({streamBase, snapshotBase, ffmpeg = 'ffmpeg', fetchImpl =
 
   async function playlist(slug) {
     const url = new URL(`${encodeURIComponent(slug)}/playlist.m3u8`, streams)
-    const first = parsePlaylist((await mediaBytes(await get(url, true), 128 * 1024)).toString(), url)
+    const first = parsePlaylist((await mediaBytes(await get(url, true), 128 * 1024)).toString(), url, false, slug)
     if (!first.variant) return first
     return parsePlaylist(
-      (await mediaBytes(await get(first.variant, true), 128 * 1024)).toString(), first.variant, true
+      (await mediaBytes(await get(first.variant, true), 128 * 1024)).toString(), first.variant, true, slug
     )
   }
 
