@@ -390,6 +390,7 @@ function mountReplacementApi(app, dependencies, env = process.env) {
       }
       cutovers = createCutovers({
         db, timeoutMs: timeout * 1000,
+        rollbackKey: Buffer.from(env.WEBCAM_REPLACEMENT_ROLLBACK_KEY || '', 'base64url'),
         encoders: encoderClients(JSON.parse(env.WEBCAM_REPLACEMENT_ENCODERS), env.WEBCAM_REPLACEMENT_ENCODER_TOKEN),
         media: makeLiveMedia({
           streamBase: env.WEBCAM_REPLACEMENT_STREAM_BASE || 'https://live.webcamgo.com/',

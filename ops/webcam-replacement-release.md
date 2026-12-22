@@ -72,6 +72,10 @@ reale, da autorizzare separatamente dall'installazione dei componenti.
    Il timeout di verifica è `WEBCAM_REPLACEMENT_LIVE_TIMEOUT_SECONDS`,
    180 secondi di default. Mantenere
    `WEBCAM_REPLACEMENT_ACTIVATION_ENABLED=false` durante i primi riscontri.
+   Configurare una chiave applicativa dedicata di 32 byte in base64url
+   in `WEBCAM_REPLACEMENT_ROLLBACK_KEY`. Custodirla nella configurazione
+   protetta della Control API e conservarla finché servono le pratiche
+   per le quali è stato cifrato il ripristino.
 4. Aggiornare Facile con l'origin della Control API e la stessa audience.
    Verificare le tre nuove installazioni e la quarta procedura. Accertare
    che un'anteprima privata richieda un operatore autorizzato anche con

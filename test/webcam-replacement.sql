@@ -233,6 +233,10 @@ BEGIN
   IF webcam_replacement.activate(test_id, revision, 'operator', 'synthetic-new-camera', 'synthetic-new-router')
     <> 'awaiting_live_checks' THEN RAISE EXCEPTION 'Wrong activation state'; END IF;
   PERFORM webcam_replacement.activate(test_id, revision, 'operator', 'synthetic-new-camera', 'synthetic-new-router');
+  IF EXISTS (SELECT 1 FROM webcam_replacement.operations o WHERE o.id = test_id
+    AND (o.original->'access' ?| ARRAY['password', 'mikrotik_password'])) THEN
+    RAISE EXCEPTION 'Activation retained plaintext rollback credentials';
+  END IF;
   PERFORM pg_temp.expect_error(format(
     'SELECT webcam_replacement.complete(%L, %L)', test_id, 'operator'
   ), 'Successful checks');
@@ -265,8 +269,12 @@ BEGIN
     OR NOT EXISTS (SELECT 1 FROM webcam_replacement.operations WHERE id = test_id
       AND live_checks->'checks' = '{"stream":true,"snapshot":true}')
   THEN RAISE EXCEPTION 'Verified temporary instance was not removed'; END IF;
-  PERFORM webcam_replacement.rollback(test_id, 'operator');
-  PERFORM webcam_replacement.rollback(test_id, 'operator');
+  PERFORM pg_temp.expect_error(format(
+    'SELECT webcam_replacement.rollback(%L, %L, %L, %L)',
+    test_id, 'operator', 'incorrect-fixture', 'synthetic-router-password'
+  ), 'does not match the rollback credentials');
+  PERFORM webcam_replacement.rollback(test_id, 'operator', 'synthetic-old-password', 'synthetic-router-password');
+  PERFORM webcam_replacement.rollback(test_id, 'operator', 'synthetic-old-password', 'synthetic-router-password');
   IF webcam_replacement.configuration(original_id) IS DISTINCT FROM original THEN
     RAISE EXCEPTION 'Rollback did not restore the original technical configuration';
   END IF;
@@ -281,7 +289,7 @@ BEGIN
     WHERE id = access_old AND host = '198.51.100.10' AND mikrotik_vpn_cert = 'fixture-old'
       AND mikrotik_password = 'synthetic-router-password'
   ) THEN RAISE EXCEPTION 'Reused MikroTik credentials and endpoint were changed'; END IF;
-  PERFORM webcam_replacement.rollback(test_reuse, 'operator');
+  PERFORM webcam_replacement.rollback(test_reuse, 'operator', 'synthetic-old-password', 'synthetic-router-password');
   PERFORM webcam_replacement.discard_test(test_reuse, 'operator');
 
   test_id := gen_random_uuid();
@@ -293,7 +301,7 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM public.webcam_access
     WHERE id = access_old AND vpn IS FALSE AND mikrotik_vpn_cert IS NULL AND mikrotik_password IS NULL
   ) THEN RAISE EXCEPTION 'Direct connection still has VPN configuration'; END IF;
-  PERFORM webcam_replacement.rollback(test_id, 'operator');
+  PERFORM webcam_replacement.rollback(test_id, 'operator', 'synthetic-old-password', 'synthetic-router-password');
   PERFORM webcam_replacement.discard_test(test_id, 'operator');
   RAISE NOTICE 'Webcam replacement lifecycle verified';
 END;

@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict')
 const {spawnSync} = require('node:child_process')
+const {randomBytes} = require('node:crypto')
 const {once} = require('node:events')
 const {test} = require('node:test')
 const express = require('express')
@@ -86,6 +87,7 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
     renderPrivateSnapshot: async () => jpeg})
   const cutovers = createCutovers({
     db, media, encoders: encoderClients({'fixture-encoder': encoderOrigin}, secret),
+    rollbackKey: randomBytes(32),
     timeoutMs: 60000, now: () => time,
   })
   const app = express()
@@ -172,6 +174,13 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   assert.equal(activated.data.cutover.phase, 'encoder')
   assert.equal((await activeConfig(original.id)).access.host, '198.51.100.87')
   assert.equal((await activeConfig(original.id)).access.mikrotik_vpn_cert, 'wgo-m321.vpn-certs.webcamgo.com')
+  const {rows: [archive]} = await db.query(`SELECT o.original, c.rollback_credentials
+    FROM webcam_replacement.operations o JOIN webcam_replacement.cutovers c ON c.operation_id = o.id
+    WHERE o.id = $1`, [id])
+  assert.equal(Object.hasOwn(archive.original.access, 'password'), false)
+  assert.equal(Object.hasOwn(archive.original.access, 'mikrotik_password'), false)
+  assert.match(archive.rollback_credentials, /^[A-Za-z0-9_-]+$/)
+  assert.equal(Object.hasOwn(activated.data.cutover, 'rollback_credentials'), false)
   await cutovers.advance(id)
   assert.equal((await request('GET', path)).data.cutover.detail, 'snapshot_not_fresh')
   assert.equal((await db.query('SELECT 1 FROM webcam_replacement.test_instances WHERE id = $1', [id])).rowCount, 1)
@@ -213,6 +222,19 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   })
   assert.equal(result.status, 200, JSON.stringify(result.data))
   await cutovers.advance(failed.id)
+  const applied = await activeConfig(other.id)
+  // An envelope from a different operation must not authorize any restoration.
+  const {rows: [savedEnvelope]} = await db.query(
+    'SELECT rollback_credentials FROM webcam_replacement.cutovers WHERE operation_id = $1', [failed.id]
+  )
+  await db.query('UPDATE webcam_replacement.cutovers SET rollback_credentials = $2 WHERE operation_id = $1',
+    [failed.id, archive.rollback_credentials])
+  await request('POST', `${failed.path}/rollback`, {})
+  const blocked = await request('GET', failed.path)
+  assert.equal(blocked.data.cutover.detail, 'rollback_credentials_unavailable')
+  assert.deepEqual(await activeConfig(other.id), applied)
+  await db.query(`UPDATE webcam_replacement.cutovers SET rollback_credentials = $2,
+    phase = 'media', failure = NULL WHERE operation_id = $1`, [failed.id, savedEnvelope.rollback_credentials])
   time += 61000
   await cutovers.advance(failed.id)
   const rolledBack = (await request('GET', failed.path)).data

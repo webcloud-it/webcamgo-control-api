@@ -23,7 +23,7 @@ vista `webcam_replacement.status`.
   in una transazione i campi tecnici della webcam originale e la lascia in
   attesa del riscontro sui servizi attivi. Dettagli o accesso condivisi bloccano
   l'operazione. Le credenziali precedenti necessarie al ripristino vengono
-  custodite nel registro privato soltanto a partire dall'attivazione.
+  cifrate dalla Control API soltanto a partire dall'attivazione.
 - `complete` richiede la prova `live` di streaming e snapshot sull'originale
   e poi rimuove l'istanza privata e le sue prove. Conserva l'esito finale e il
   registro per `rollback`. `discard_test` libera una bozza annullata o la
@@ -52,6 +52,7 @@ anche `activate:webcam-replacements` ed è disabilitata di default.
 | `WEBCAM_REPLACEMENT_FFMPEG` | Binario per decodificare l'RTSP, predefinito `ffmpeg` |
 | `WEBCAM_REPLACEMENT_ENCODERS`, `WEBCAM_REPLACEMENT_ENCODER_TOKEN` | Origin interni e token di ricarica Westlake |
 | `WEBCAM_REPLACEMENT_ACTIVATION_ENABLED` | Abilitazione esplicita dopo il preflight |
+| `WEBCAM_REPLACEMENT_ROLLBACK_KEY` | Chiave applicativa di 32 byte in base64url, conservata sul server Control API per il ripristino |
 
 Il frontend usa `VITE_WEBCAM_REPLACEMENT_API` (base senza `/v1`) e
 `VITE_WEBCAM_REPLACEMENT_AUDIENCE` (stesso destinatario del backend).

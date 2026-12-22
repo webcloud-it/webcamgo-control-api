@@ -12,6 +12,7 @@ CREATE TABLE webcam_replacement.cutovers (
   restored_at timestamptz,
   wanted_source text NOT NULL CHECK (wanted_source ~ '^[0-9a-f]{64}$'),
   previous_source text NOT NULL CHECK (previous_source ~ '^[0-9a-f]{64}$'),
+  rollback_credentials text NOT NULL,
   encoder_hosts text[] NOT NULL CHECK (cardinality(encoder_hosts) > 0),
   stream_cursor jsonb,
   snapshot_mode text CHECK (snapshot_mode IN ('public', 'private_disabled')),

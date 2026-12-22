@@ -1,9 +1,30 @@
 'use strict'
 
-const {createHash} = require('node:crypto')
+const {createCipheriv, createDecipheriv, createHash, randomBytes} = require('node:crypto')
 const {probeError} = require('./replacement-probes')
 
 const activePhases = ['encoder', 'media', 'restore_encoder', 'restore_media']
+
+function rollbackCredentials(key) {
+  if (!Buffer.isBuffer(key) || key.length !== 32) throw new Error('Invalid replacement rollback key')
+  // The key stays with the Control API. Neither the database nor Facile receives it.
+  return {
+    seal(id, {password, mikrotik_password}) {
+      const nonce = randomBytes(12)
+      const cipher = createCipheriv('aes-256-gcm', key, nonce)
+      cipher.setAAD(Buffer.from(id))
+      const ciphertext = Buffer.concat([cipher.update(JSON.stringify([password, mikrotik_password])), cipher.final()])
+      return Buffer.concat([nonce, cipher.getAuthTag(), ciphertext]).toString('base64url')
+    },
+    open(id, envelope) {
+      const bytes = Buffer.from(envelope, 'base64url')
+      const decipher = createDecipheriv('aes-256-gcm', key, bytes.subarray(0, 12))
+      decipher.setAAD(Buffer.from(id))
+      decipher.setAuthTag(bytes.subarray(12, 28))
+      return JSON.parse(Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]))
+    },
+  }
+}
 
 function sourceRevision(access) {
   const {host, rtsp_port, user, password, url_rtsp} = access
@@ -58,7 +79,8 @@ async function transaction(client, work) {
   }
 }
 
-function createCutovers({db, encoders, media, timeoutMs = 180000, now = Date.now}) {
+function createCutovers({db, encoders, media, rollbackKey, timeoutMs = 180000, now = Date.now}) {
+  const credentials = rollbackCredentials(rollbackKey)
   async function withLock(id, work, busy = null) {
     const client = await db.connect()
     let webcamId
@@ -91,7 +113,8 @@ function createCutovers({db, encoders, media, timeoutMs = 180000, now = Date.now
   async function binding(client, webcamId) {
     const {rows: [row]} = await client.query(`
       SELECT w.slug, d.enable_snapshot, d.in_use, h.serial_number,
-        webcam_replacement.configuration(w.id)->'access' AS access,
+        configuration.value->'access' AS access,
+        sha256(convert_to(configuration.value::text, 'UTF8')) AS backup_revision,
         ARRAY(
           SELECT DISTINCT coalesce(e.hostname, '') FROM public.encoders_webcams link
           LEFT JOIN public.encoders e ON e.id = link.encoders_id
@@ -100,6 +123,7 @@ function createCutovers({db, encoders, media, timeoutMs = 180000, now = Date.now
       FROM public.webcams2 w
       JOIN public.webcam_details d ON d.id = w.webcam_details_id
       LEFT JOIN public.webcam_hardware h ON h.id = d.webcam_hardware_id
+      CROSS JOIN LATERAL (SELECT webcam_replacement.configuration(w.id) AS value) configuration
       WHERE w.id = $1`, [webcamId])
     if (!row?.access || !/^[a-z0-9][a-z0-9_-]*$/i.test(row.slug) || !row.hosts.length
       || row.hosts.some(host => !host)) {
@@ -127,8 +151,8 @@ function createCutovers({db, encoders, media, timeoutMs = 180000, now = Date.now
         throw probeError('Attiva la sostituzione in una fascia in cui lo streaming è previsto', 409)
       }
       await transaction(client, async () => {
-        await client.query('SELECT webcam_replacement.activate($1,$2,$3,$4,$5)',
-          [id, revision, actor, password, routerPassword])
+        await client.query('SELECT webcam_replacement.activate($1,$2,$3,$4,$5,$6)',
+          [id, revision, actor, password, routerPassword, original.backup_revision])
         const applied = await binding(client, webcamId)
         if (JSON.stringify(applied.hosts) !== JSON.stringify(original.hosts)) {
           throw probeError('Le assegnazioni Westlake sono cambiate', 409)
@@ -136,18 +160,24 @@ function createCutovers({db, encoders, media, timeoutMs = 180000, now = Date.now
         const startedAt = new Date(now())
         await client.query(`
           INSERT INTO webcam_replacement.cutovers
-            (operation_id,actor,phase,started_at,deadline,wanted_source,previous_source,encoder_hosts)
-          VALUES ($1,$2,'encoder',$3,$4,$5,$6,$7)`,
+            (operation_id,actor,phase,started_at,deadline,wanted_source,previous_source,encoder_hosts,rollback_credentials)
+          VALUES ($1,$2,'encoder',$3,$4,$5,$6,$7,$8)`,
           [id, actor, startedAt, new Date(+startedAt + timeoutMs), sourceRevision(applied.access),
-            sourceRevision(original.access), applied.hosts])
+            sourceRevision(original.access), applied.hosts, credentials.seal(id, original.access)])
       })
     }, 'throw')
   }
 
   async function restoreConfig(client, current, actor, reason) {
+    let passwords
+    try { passwords = credentials.open(current.operation_id, current.rollback_credentials) }
+    catch {
+      return update(client, current.operation_id, 'restore_blocked', 'rollback_credentials_unavailable', reason)
+    }
     try {
       await transaction(client, async () => {
-        await client.query('SELECT webcam_replacement.rollback($1,$2)', [current.operation_id, actor])
+        await client.query('SELECT webcam_replacement.rollback($1,$2,$3,$4)',
+          [current.operation_id, actor, ...passwords])
         const restoredAt = new Date(now())
         await client.query(`UPDATE webcam_replacement.cutovers SET phase = 'restore_encoder',
           failure = coalesce(failure, $2), detail = NULL, stream_cursor = NULL, snapshot_mode = NULL,

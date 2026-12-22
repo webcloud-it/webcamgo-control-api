@@ -401,7 +401,8 @@ END;
 $$;
 
 CREATE FUNCTION webcam_replacement.activate(
-  p_id uuid, p_revision integer, p_actor text, p_camera_password text, p_router_password text DEFAULT NULL
+  p_id uuid, p_revision integer, p_actor text, p_camera_password text, p_router_password text DEFAULT NULL,
+  p_backup_revision bytea DEFAULT NULL
 )
 RETURNS text LANGUAGE plpgsql SET search_path = pg_catalog SET lock_timeout = '3s' AS $$
 DECLARE
@@ -433,7 +434,8 @@ BEGIN
   LOCK TABLE public.webcams2, public.webcam_details, public.webcam_access,
     public.webcam_hardware, public.webcam_software IN SHARE ROW EXCLUSIVE MODE;
   original_config := webcam_replacement.configuration(operation.webcam_id);
-  IF sha256(convert_to(original_config::text, 'UTF8')) IS DISTINCT FROM operation.original_revision THEN
+  IF sha256(convert_to(original_config::text, 'UTF8')) IS DISTINCT FROM operation.original_revision
+    OR p_backup_revision IS NOT NULL AND p_backup_revision IS DISTINCT FROM operation.original_revision THEN
     RAISE EXCEPTION 'Original technical configuration changed';
   END IF;
   PERFORM webcam_replacement.assert_exclusive(operation.original);
@@ -500,7 +502,7 @@ BEGIN
     'hardware_id', hardware.id, 'software_id', software.id, 'access', proposed_access
   );
   PERFORM webcam_replacement.write_configuration(next_config);
-  UPDATE webcam_replacement.operations SET state = 'awaiting_live_checks', original = original_config,
+  UPDATE webcam_replacement.operations SET state = 'awaiting_live_checks',
     activated_by = p_actor, applied_revision =
       sha256(convert_to(webcam_replacement.configuration(operation.webcam_id)::text, 'UTF8'))
   WHERE id = p_id;
@@ -536,11 +538,14 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION webcam_replacement.rollback(p_id uuid, p_actor text)
+CREATE FUNCTION webcam_replacement.rollback(
+  p_id uuid, p_actor text, p_camera_password text, p_router_password text
+)
 RETURNS text LANGUAGE plpgsql SET search_path = pg_catalog SET lock_timeout = '3s' AS $$
 DECLARE
   operation webcam_replacement.operations;
   active_config jsonb;
+  original_config jsonb;
 BEGIN
   SELECT * INTO STRICT operation FROM webcam_replacement.operations WHERE id = p_id FOR UPDATE;
   IF operation.state = 'rolled_back' THEN RETURN operation.state; END IF;
@@ -553,6 +558,11 @@ BEGIN
   active_config := webcam_replacement.configuration(operation.webcam_id);
   IF sha256(convert_to(active_config::text, 'UTF8')) IS DISTINCT FROM operation.applied_revision THEN
     RAISE EXCEPTION 'Active technical configuration changed after activation';
+  END IF;
+  original_config := jsonb_set(operation.original, '{access}', operation.original->'access' ||
+    jsonb_build_object('password', p_camera_password, 'mikrotik_password', p_router_password));
+  IF sha256(convert_to(original_config::text, 'UTF8')) IS DISTINCT FROM operation.original_revision THEN
+    RAISE EXCEPTION 'Previous technical configuration does not match the rollback credentials';
   END IF;
   PERFORM webcam_replacement.assert_exclusive(operation.original);
   PERFORM webcam_replacement.assert_endpoint(
@@ -583,7 +593,7 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'Previous hardware has been reassigned';
   END IF;
-  PERFORM webcam_replacement.write_configuration(operation.original);
+  PERFORM webcam_replacement.write_configuration(original_config);
   UPDATE webcam_replacement.operations SET state = 'rolled_back', rolled_back_by = p_actor WHERE id = p_id;
   RETURN 'rolled_back';
 END;
