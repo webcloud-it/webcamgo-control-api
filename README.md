@@ -31,15 +31,48 @@ vista `webcam_replacement.status`.
   pianificazioni attive. Quando lo snapshot pubblico è disabilitato, la prova
   usa uno snapshot privato della webcam originale.
 
-I comandi sono funzioni SQL invoker e la migrazione revoca l'accesso a
-`PUBLIC`. L'integrazione successiva deve esporli solo tramite il backend
-amministrativo con identità nominativa e assegnare i permessi al ruolo scelto.
-Gli esiti delle sonde, la conferma in sito e la risoluzione dei segreti sono
-responsabilità di quel backend. La migrazione attuale rimuove soltanto risorse
-nel registro privato. Il backend dovrà verificare e chiudere eventuali stream
-di anteprima, prenotazioni d'inventario e altre risorse esterne create
-esclusivamente per il collaudo prima di invocare `complete`.
+### API per Facile
+
+Applicare anche `sql/webcam-replacement-vpn-reservations.sql` nell'ambiente di
+test. Le migrazioni mantengono lo schema privato. Il backend richiede un ruolo
+PostgreSQL dedicato con accesso allo schema e alle operazioni di catalogo
+necessarie, mentre i servizi pubblici conservano i permessi esistenti.
+
+`/v1/replacements` richiede un bearer nominativo Auth0 per il destinatario
+dell'API e lo scope `manage:webcam-replacements`. L'attivazione richiede
+anche `activate:webcam-replacements` ed è disabilitata di default.
+
+| Variabile | Funzione |
+| --- | --- |
+| `WEBCAM_REPLACEMENT_ISSUER`, `WEBCAM_REPLACEMENT_AUDIENCE` | Identità e destinatario Auth0 |
+| `WEBCAM_REPLACEMENT_DATABASE_URL` | Connessione del backend allo schema privato |
+| `WEBCAM_REPLACEMENT_PROBE_CIDRS` | CIDR IPv4 degli apparati raggiungibili dal backend |
+| `WEBCAM_REPLACEMENT_VPN_CIDRS`, `WEBCAM_REPLACEMENT_ROUTER_PORT` | Rete VPN e porta REST MikroTik |
+| `WEBCAM_REPLACEMENT_FFMPEG` | Binario per decodificare l'RTSP, predefinito `ffmpeg` |
+| `WEBCAM_REPLACEMENT_ACTIVATION_ENABLED` | Abilitazione esplicita, dopo integrazione Westlake |
+
+Il frontend usa `VITE_WEBCAM_REPLACEMENT_API` (base senza `/v1`) e
+`VITE_WEBCAM_REPLACEMENT_AUDIENCE` (stesso destinatario del backend).
+
+Il runtime delle sonde deve avere egress limitato alle reti degli apparati
+e accesso all'emittente Auth0 e al database. L'allowlist applicativa valida
+la destinazione iniziale. La rete di prova deve essere raggiungibile dalla
+Control API. Le credenziali inserite per il collaudo viaggiano nel corpo
+delle richieste protette e vanno reinserite dopo un ricaricamento. Gli
+esiti e la configurazione sono persistenti.
+
+L'anteprima RTSP decodifica un campione di quattro secondi. JPEG e MP4 vengono
+restituiti direttamente in una risposta privata con `no-store`. Facile usa URL
+blob e li revoca alla chiusura dell'anteprima o al cambio di pratica. I servizi
+pubblici non ricevono righe o file di collaudo. Il recupero dei servizi attivi
+dopo l'attivazione e la chiusura delle risorse esterne restano a carico
+dell'integrazione Westlake prima di invocare `complete`.
 
 Il test usa uno schema sintetico. Eseguirlo con `psql -X -d <db-di-test-vuoto> -f test/webcam-replacement.sql`
 su un database locale usa e getta. Il test copre le tre topologie, l'isolamento,
 il trasferimento, il ripristino e la pulizia dopo esito positivo.
+
+`node --test test/replacement-api.test.js` verifica l'accesso alle anteprime
+con JWT sintetici e una webcam HTTP locale. Per includere un feed RTSP
+sintetico, impostare `WEBCAM_TEST_RTSP_PORT` e `WEBCAM_TEST_FFMPEG` e
+pubblicare un feed H.264 locale sul percorso `/fixture`.

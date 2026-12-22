@@ -7,6 +7,7 @@ const {Cam} = require('onvif')
 const {fetch} = require('undici')
 const net = require('net')
 const sharp = require('sharp')
+const {mountReplacementApi} = require('./replacement-api')
 
 const app = express()
 app.set('trust proxy', 1)
@@ -14,13 +15,14 @@ app.use(express.json({limit: '2mb'}))
 
 app.use((req, res, next) => {
   const start = Date.now()
+  const loggedPath = req.path.toLowerCase().startsWith('/v1/replacements') ? req.path : req.originalUrl
   console.log(
-    `[REQ] ${req.method} ${req.originalUrl} origin=${req.headers.origin || '-'} ct=${req.headers['content-type'] || '-'}`
+    `[REQ] ${req.method} ${loggedPath} origin=${req.headers.origin || '-'} ct=${req.headers['content-type'] || '-'}`
   )
 
   res.on('finish', () => {
     console.log(
-      `[RES] ${req.method} ${req.originalUrl} -> ${res.statusCode} ${Date.now() - start}ms`
+      `[RES] ${req.method} ${loggedPath} -> ${res.statusCode} ${Date.now() - start}ms`
     )
   })
 
@@ -65,6 +67,11 @@ function requireApiKey(req, res, next) {
   next()
 }
 
+mountReplacementApi(app, {
+  connect: options => connectOnvif({...options, preserveAddress: true}),
+  tcpPing,
+  fetchCamera: fetchWithBasicOrDigest,
+})
 app.use(requireApiKey)
 
 /* ──────────────────────────────────────────────
@@ -152,12 +159,13 @@ function buildDigestAuthHeader({method, url, user, pass, challenge, nc = '000000
 
 async function fetchWithBasicOrDigest(
   url,
-  {method = 'GET', user, pass, headers = {}, body, timeoutMs = 8000} = {}
+  {method = 'GET', user, pass, headers = {}, body, timeoutMs = 8000, redirect, requestSignal} = {}
 ) {
   // 1) prova preemptive Basic (molte cam accettano)
   // 2) se 401 con Digest challenge -> retry Digest
   // 3) se 401 con Basic challenge -> retry Basic (non-preemptive ma uguale)
   return withTimeout(timeoutMs, async signal => {
+    if (requestSignal) signal = AbortSignal.any([signal, requestSignal])
     const commonHeaders = {
       'User-Agent': 'webcamgo-control-api',
       ...headers,
@@ -167,6 +175,7 @@ async function fetchWithBasicOrDigest(
     let r = await fetch(url, {
       method,
       signal,
+      redirect,
       headers: {
         ...commonHeaders,
         ...(user && pass ? {Authorization: toBasicAuthHeader(user, pass)} : {}),
@@ -178,11 +187,13 @@ async function fetchWithBasicOrDigest(
 
     const wwwAuth = r.headers.get('www-authenticate') || ''
     if (looksLikeDigestChallenge(wwwAuth) && user && pass) {
+      await r.body?.cancel()
       const challenge = parseDigestChallenge(wwwAuth)
       const auth = buildDigestAuthHeader({method, url, user, pass, challenge})
       r = await fetch(url, {
         method,
         signal,
+        redirect,
         headers: {...commonHeaders, Authorization: auth},
         body,
       })
@@ -191,9 +202,11 @@ async function fetchWithBasicOrDigest(
 
     // fallback: se basic richiesto
     if (/^basic/i.test(wwwAuth) && user && pass) {
+      await r.body?.cancel()
       r = await fetch(url, {
         method,
         signal,
+        redirect,
         headers: {...commonHeaders, Authorization: toBasicAuthHeader(user, pass)},
         body,
       })
@@ -204,7 +217,7 @@ async function fetchWithBasicOrDigest(
   })
 }
 
-async function connectOnvif({ip, port = 80, user, pass, timeoutMs = 9000}) {
+async function connectOnvif({ip, port = 80, user, pass, timeoutMs = 9000, preserveAddress = false}) {
   return withTimeout(timeoutMs, async () => {
     return new Promise((resolve, reject) => {
       new Cam(
@@ -213,6 +226,7 @@ async function connectOnvif({ip, port = 80, user, pass, timeoutMs = 9000}) {
           port: parseInt(port, 10),
           username: user,
           password: pass,
+          preserveAddress,
         },
         function (err) {
           if (err) return reject(err)

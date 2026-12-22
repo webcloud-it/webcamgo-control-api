@@ -3,7 +3,11 @@
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
-CREATE TABLE public.webcam_models (id uuid PRIMARY KEY);
+CREATE TABLE public.webcam_brands (id uuid PRIMARY KEY, name text);
+CREATE TABLE public.webcam_models (
+  id uuid PRIMARY KEY, model_number text,
+  webcam_brands_id uuid REFERENCES public.webcam_brands
+);
 CREATE TABLE public.webcam_hardware (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   serial_number text,
@@ -44,6 +48,7 @@ CREATE TABLE public.encoders_webcams (webcams_id uuid REFERENCES public.webcams2
 CREATE TABLE public.streamers_webcams (webcams_id uuid REFERENCES public.webcams2, streamer text);
 
 \ir ../sql/webcam-replacement.sql
+\ir ../sql/webcam-replacement-vpn-reservations.sql
 
 -- A deliberately restricted role has only the same public catalog read.
 DO $$
@@ -107,7 +112,7 @@ DECLARE
   hardware jsonb;
   revision integer;
 BEGIN
-  INSERT INTO public.webcam_models VALUES (model_old), (model_new);
+  INSERT INTO public.webcam_models (id, model_number) VALUES (model_old, 'Old model'), (model_new, 'Mockup Model');
   INSERT INTO public.webcam_hardware VALUES (hardware_old, 'PREVIOUS-100', 100, model_old);
   INSERT INTO public.webcam_software VALUES
     (software_old, model_old, 'old firmware', '2.4'), (software_new, model_new, 'new firmware', '2.6');

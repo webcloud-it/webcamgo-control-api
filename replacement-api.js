@@ -1,0 +1,340 @@
+'use strict'
+
+const express = require('express')
+const {randomUUID} = require('node:crypto')
+const {auth, requiredScopes} = require('express-oauth2-jwt-bearer')
+const {Pool} = require('pg')
+const {allowedAddresses, makeProbes, probeError} = require('./replacement-probes')
+
+const idPattern = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+const selectStatus = `SELECT s.*, r.device_name AS reserved_router, r.certificate AS reserved_certificate,
+    m.model_number, b.name AS manufacturer
+  FROM webcam_replacement.status s
+  LEFT JOIN webcam_replacement.vpn_reservations r ON r.instance_id = s.id
+  LEFT JOIN public.webcam_models m ON m.id = (s.hardware->>'webcam_models_id')::uuid
+  LEFT JOIN public.webcam_brands b ON b.id = m.webcam_brands_id`
+const allowedFields = [
+  'host','http_port','rtsp_port','url_rtsp','user','private_ip','gateway_ip','public_static_ip','vpn',
+  'mikrotik_vpn_ip','mikrotik_winbox_port','mikrotik_user','mikrotik_vpn_cert',
+]
+const modes = new Set(['direct', 'existing', 'new'])
+
+function uuid(value) {
+  if (typeof value !== 'string' || !idPattern.test(value)) throw probeError('Identificativo non valido')
+  return value
+}
+
+function credential(value, required = true) {
+  if (value == null || value === '') {
+    if (!required) return undefined
+    throw probeError('Inserisci la password della webcam')
+  }
+  if (typeof value !== 'string' || value.length > 512 || /[\u0000-\u001f]/.test(value)) {
+    throw probeError('Credenziale non valida')
+  }
+  return value
+}
+
+function readConnection(value) {
+  if (!value || Array.isArray(value) || typeof value !== 'object'
+    || Object.keys(value).some(key => !allowedFields.includes(key))) throw probeError('Connessione non valida')
+  return Object.fromEntries(Object.entries(value).map(([key, field]) =>
+    [key, typeof field === 'string' ? field.trim() : field]
+  ))
+}
+
+function asyncRoute(handler) {
+  return (req, res, next) => Promise.resolve(handler(req, res)).catch(next)
+}
+
+function limitWork(maximum) {
+  let running = 0
+  return async function run(work) {
+    if (running >= maximum) throw probeError('Sonde occupate. Riprova tra poco.', 429)
+    running++
+    try { return await work() } finally { running-- }
+  }
+}
+
+function replacementRouter({db, authorize, authorizeActivation, probes, activationEnabled = false}) {
+  const router = express.Router()
+  const runProbe = limitWork(4)
+
+  router.use((req, res, next) => {
+    res.set({'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'})
+    next()
+  })
+  router.use(authorize)
+
+  async function getStatus(id, database = db) {
+    const {rows: [row]} = await database.query(`${selectStatus} WHERE s.id = $1`, [uuid(id)])
+    if (!row) throw probeError('Sostituzione non trovata', 404)
+    return {...row, activation_enabled: activationEnabled}
+  }
+
+  function editable(row, revision) {
+    if (row.state !== 'preparing' || row.revision !== revision) {
+      throw probeError('La preparazione è cambiata. Ricarica lo stato.', 409)
+    }
+  }
+
+  function phaseConnection(row, phase) {
+    if (phase !== 'lab' && phase !== 'site') throw probeError('Fase di verifica non valida')
+    return phase === 'lab' ? row.lab : row.target
+  }
+
+  async function routerPassword(row, connection, supplied) {
+    const password = credential(supplied, false)
+    if (password || !connection?.vpn) return password
+    const original = row.original.access
+    if (connection.mikrotik_vpn_cert !== original.mikrotik_vpn_cert
+      || connection.mikrotik_vpn_ip !== original.mikrotik_vpn_ip
+      || connection.mikrotik_user !== original.mikrotik_user) return undefined
+    const {rows: [result]} = await db.query(
+      `SELECT webcam_replacement.configuration($1)->'access'->>'mikrotik_password' AS password`,
+      [row.webcam_id]
+    )
+    return result?.password
+  }
+
+  router.get('/webcams', asyncRoute(async (req, res) => {
+    const result = await db.query(`SELECT w.id, w.slug, w.name, o.id AS operation_id
+      FROM public.webcams2 w JOIN public.webcam_details d ON d.id = w.webcam_details_id
+      LEFT JOIN webcam_replacement.operations o ON o.webcam_id = w.id
+        AND o.state IN ('preparing', 'awaiting_live_checks')
+      WHERE d.webcam_access_id IS NOT NULL AND ($1::uuid IS NULL OR w.id = $1)
+      ORDER BY w.name, w.id`, [req.query.webcamId ? uuid(req.query.webcamId) : null])
+    res.json(result.rows)
+  }))
+
+  router.post('/', asyncRoute(async (req, res) => {
+    const webcam = uuid(req.body?.webcamId)
+    const dbClient = await db.connect()
+    let id
+    try {
+      await dbClient.query('BEGIN')
+      const {rows: [row]} = await dbClient.query(
+        'SELECT slug FROM public.webcams2 WHERE id = $1 FOR UPDATE', [webcam]
+      )
+      if (!row) throw probeError('Webcam non trovata', 404)
+      const {rows: [existing]} = await dbClient.query(
+        `SELECT id FROM webcam_replacement.operations
+         WHERE webcam_id = $1 AND state IN ('preparing', 'awaiting_live_checks')`, [webcam]
+      )
+      id = existing?.id || randomUUID()
+      if (!existing) {
+        const base = row.slug.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'webcam'
+        const {rows: [conflict]} = await dbClient.query(`SELECT 1 FROM public.webcams2 WHERE slug = $1
+          UNION ALL SELECT 1 FROM webcam_replacement.test_instances WHERE slug = $1 LIMIT 1`, [`${base}-test`])
+        const slug = conflict ? `${base}-test-${id.slice(0, 8)}` : `${base}-test`
+        await dbClient.query('SELECT webcam_replacement.begin_test($1, $2, $3, $4)', [id, webcam, slug, req.auth.payload.sub])
+      }
+      await dbClient.query('COMMIT')
+    } catch (error) {
+      await dbClient.query('ROLLBACK')
+      throw error
+    } finally { dbClient.release() }
+    res.json(await getStatus(id))
+  }))
+
+  router.get('/:id', asyncRoute(async (req, res) => res.json(await getStatus(req.params.id))))
+
+  router.post('/:id/reserve-vpn', asyncRoute(async (req, res) => {
+    const id = uuid(req.params.id)
+    const deviceName = req.body?.deviceName?.trim().toLowerCase()
+    const certificate = req.body?.vpnProfile?.trim().toLowerCase()
+    if (!/^wgo-m\d+$/.test(deviceName || '') || certificate !== `${deviceName}.vpn-certs.webcamgo.com`) {
+      throw probeError('Identità o profilo MikroTik non valido')
+    }
+    const client = await db.connect()
+    try {
+      await client.query('BEGIN')
+      const {rows: [operation]} = await client.query(
+        'SELECT state FROM webcam_replacement.operations WHERE id = $1 FOR UPDATE', [id]
+      )
+      if (operation?.state !== 'preparing') throw probeError('Sostituzione non modificabile', 409)
+      await client.query('SELECT pg_advisory_xact_lock(174931, 1)')
+      const {rows: [used]} = await client.query(
+        `SELECT 1 FROM public.webcam_access WHERE lower(btrim(mikrotik_vpn_cert)) = $2
+         UNION ALL SELECT 1 FROM webcam_replacement.test_instances WHERE id <> $1 AND
+         ($2 = lower(btrim(lab->>'mikrotik_vpn_cert')) OR $2 = lower(btrim(target->>'mikrotik_vpn_cert')))
+         LIMIT 1`, [id, certificate]
+      )
+      if (used) throw probeError('Il profilo VPN è già assegnato', 409)
+      const result = await client.query(`INSERT INTO webcam_replacement.vpn_reservations AS r
+        (instance_id, device_name, certificate) VALUES ($1, $2, $3)
+        ON CONFLICT (instance_id) DO UPDATE SET device_name = excluded.device_name
+        WHERE r.device_name = excluded.device_name AND r.certificate = excluded.certificate
+        RETURNING instance_id`, [id, deviceName, certificate])
+      if (!result.rowCount) throw probeError('L’istanza dispone già di un profilo VPN riservato', 409)
+      await client.query('COMMIT')
+    } catch (error) {
+      await client.query('ROLLBACK')
+      throw error
+    } finally { client.release() }
+    res.json(await getStatus(id))
+  }))
+
+  router.put('/:id', asyncRoute(async (req, res) => {
+    const row = await getStatus(req.params.id)
+    const {revision, mode, wgoId} = req.body || {}
+    editable(row, revision)
+    if (!modes.has(mode) || (wgoId != null && (!Number.isInteger(wgoId) || wgoId <= 0))) {
+      throw probeError('Topologia o numero WGO non valido')
+    }
+    const lab = readConnection(req.body.lab)
+    const target = readConnection(req.body.target)
+    probes.validate(lab)
+    probes.validate(target)
+    const original = row.original.access
+    if (mode === 'new' && (!target.vpn || target.mikrotik_vpn_cert !== row.reserved_certificate)) {
+      throw probeError('Riserva il profilo VPN del nuovo MikroTik prima di salvare')
+    }
+    if (mode === 'existing' && (!target.vpn || !original.vpn
+      || ['mikrotik_vpn_cert', 'mikrotik_vpn_ip', 'mikrotik_user', 'mikrotik_winbox_port']
+        .some(field => target[field] !== original[field]))) {
+      throw probeError('Il MikroTik deve coincidere con quello già installato')
+    }
+    if (mode === 'direct' && target.vpn) throw probeError('La connessione diretta non prevede una VPN')
+    await db.query('SELECT webcam_replacement.assert_endpoint($1, NULL)', [lab])
+    if (lab.vpn && (mode !== 'new' || lab.mikrotik_vpn_cert !== row.reserved_certificate)) {
+      throw probeError('Il collaudo in ufficio richiede un profilo VPN riservato e distinto da quello in servizio')
+    }
+    const password = credential(req.body.password)
+    const info = await runProbe(async () => {
+      try { return await probes.inspect(lab, password) }
+      catch { throw probeError('Rilevamento ONVIF non riuscito sulla webcam di collaudo', 422) }
+    })
+    if ((!lab.url_rtsp && !info.rtsp_path) || !info.firmware_version) {
+      throw probeError('ONVIF non ha restituito firmware e profilo video utilizzabili', 422)
+    }
+    const {rows: models} = await db.query(`SELECT m.id, lower(btrim(b.name)) = lower($2) AS brand_match
+      FROM public.webcam_models m
+      LEFT JOIN public.webcam_brands b ON b.id = m.webcam_brands_id
+      WHERE lower(btrim(m.model_number)) = lower($1)
+      ORDER BY (lower(btrim(b.name)) = lower($2)) DESC NULLS LAST, m.id LIMIT 2`,
+      [info.model_number, info.manufacturer]
+    )
+    if (!models.length || (models.length > 1 && (!models[0].brand_match || models[1].brand_match))) {
+      throw probeError('Censisci o disambigua il modello ONVIF nel catalogo WebcamGo', 422)
+    }
+    lab.url_rtsp ||= info.rtsp_path
+    target.url_rtsp ||= lab.url_rtsp
+    const hardware = {serial_number: info.serial_number, firmware_version: info.firmware_version,
+      onvif_version: info.onvif_version,
+      webcam_models_id: models[0].id, wgo_id: wgoId}
+    await db.query('SELECT webcam_replacement.configure_test($1,$2,$3,$4,$5,$6,$7)',
+      [row.id, revision, lab, target, hardware, `operator:${row.id}:camera`, target.vpn ? `operator:${row.id}:router` : null])
+    res.json({...await getStatus(row.id), detected: {model: info.model_number, brand: info.manufacturer}})
+  }))
+
+  router.post('/:id/verify', asyncRoute(async (req, res) => {
+    const row = await getStatus(req.params.id)
+    const {revision, phase, password, routerPassword: supplied, installed} = req.body || {}
+    editable(row, revision)
+    if (phase === 'site' && installed !== true) throw probeError('Conferma l’installazione nella posizione definitiva')
+    const connection = phaseConnection(row, phase)
+    const cameraPassword = credential(password)
+    const routerSecret = await routerPassword(row, connection, supplied)
+    const result = await runProbe(() => probes.verify(
+      connection, cameraPassword, routerSecret, AbortSignal.timeout(28000)
+    ))
+    await db.query('SELECT webcam_replacement.record_probe($1,$2,$3,$4,$5)',
+      [row.id, revision, phase, result.serial, result.checks])
+    res.json(await getStatus(row.id))
+  }))
+
+  router.post('/:id/preview/:kind', asyncRoute(async (req, res) => {
+    const kind = req.params.kind
+    if (kind !== 'video' && kind !== 'snapshot') throw probeError('Anteprima non trovata', 404)
+    const row = await getStatus(req.params.id)
+    const {revision, phase, password, installed} = req.body || {}
+    editable(row, revision)
+    if (phase === 'site' && installed !== true) throw probeError('Conferma l’installazione nella posizione definitiva')
+    const connection = phaseConnection(row, phase)
+    if (!connection) throw probeError('Salva la configurazione prima di aprire l’anteprima', 409)
+    const cameraPassword = credential(password)
+    const disconnect = new AbortController()
+    res.on('close', () => disconnect.abort())
+    const media = await runProbe(async () => {
+      try { return await probes.preview(connection, cameraPassword, row.hardware.serial_number, kind, disconnect.signal) }
+      catch (error) { throw error.status ? error : probeError('Anteprima non disponibile', 422) }
+    })
+    const updated = await getStatus(row.id)
+    editable(updated, revision)
+    res.type(kind === 'video' ? 'video/mp4' : 'image/jpeg').send(media)
+  }))
+
+  router.post('/:id/activate', authorizeActivation, asyncRoute(async (req, res) => {
+    if (!activationEnabled) throw probeError('Attivazione disponibile dopo l’integrazione dell’encoder', 409)
+    const row = await getStatus(req.params.id)
+    if (row.state === 'awaiting_live_checks' || row.state === 'completed') return res.json(row)
+    if (req.body?.installed !== true) throw probeError('Conferma l’installazione nella posizione definitiva')
+    editable(row, req.body.revision)
+    const password = credential(req.body?.password)
+    const routerSecret = credential(req.body?.routerPassword, false)
+    const routerProbeSecret = await routerPassword(row, row.target, routerSecret)
+    const proof = await runProbe(() => probes.verify(
+      row.target, password, routerProbeSecret, AbortSignal.timeout(28000)
+    ))
+    await db.query('SELECT webcam_replacement.record_probe($1,$2,$3,$4,$5)',
+      [row.id, req.body.revision, 'site', proof.serial, proof.checks])
+    await db.query('SELECT webcam_replacement.activate($1,$2,$3,$4,$5)',
+      [row.id, req.body.revision, req.auth.payload.sub, password, routerSecret])
+    res.json(await getStatus(row.id))
+  }))
+
+  router.use((error, req, res, next) => {
+    if (res.headersSent) return next(error)
+    const status = error.status || (error.code === '23505' || error.code === 'P0001' ? 409 : 500)
+    const message = error.status && status >= 400 && status < 500 && !error.headers
+      ? error.message
+      : status === 401 ? 'Autenticazione richiesta'
+        : status === 403 ? 'Operatore non autorizzato'
+          : status === 409 ? 'Conflitto nella sostituzione. Controlla configurazione, assegnazioni e verifiche.'
+            : 'Operazione WebcamGo non riuscita'
+    res.status(status).json({message})
+  })
+  return router
+}
+
+function operatorAuthorization(options) {
+  function headerOnly(req, res, next) {
+    if (!/^Bearer \S+$/i.test(req.get('Authorization') || '')
+      || req.query.access_token !== undefined || req.body?.access_token !== undefined) {
+      return next(probeError('Autenticazione richiesta', 401))
+    }
+    next()
+  }
+  function nominative(req, res, next) {
+    if (typeof req.auth?.payload?.sub !== 'string' || !req.auth.payload.sub
+      || req.auth.payload.gty === 'client-credentials' || req.auth.payload.sub.endsWith('@clients')) {
+      return next(probeError('Operatore nominativo richiesto', 403))
+    }
+    next()
+  }
+  return [headerOnly, auth({...options, tokenSigningAlg: 'RS256'}), nominative,
+    requiredScopes('manage:webcam-replacements')]
+}
+
+function mountReplacementApi(app, dependencies, env = process.env) {
+  const issuerBaseURL = env.WEBCAM_REPLACEMENT_ISSUER
+  const audience = env.WEBCAM_REPLACEMENT_AUDIENCE
+  const connectionString = env.WEBCAM_REPLACEMENT_DATABASE_URL
+  if (!issuerBaseURL || !audience || !connectionString || !env.WEBCAM_REPLACEMENT_PROBE_CIDRS) return
+  const probes = makeProbes({
+    ...dependencies, ffmpeg: env.WEBCAM_REPLACEMENT_FFMPEG,
+    authorized: allowedAddresses(env.WEBCAM_REPLACEMENT_PROBE_CIDRS),
+    vpnAddresses: allowedAddresses(env.WEBCAM_REPLACEMENT_VPN_CIDRS),
+    routerPort: Number(env.WEBCAM_REPLACEMENT_ROUTER_PORT || 80),
+  })
+  app.use('/v1/replacements', replacementRouter({
+    db: new Pool({connectionString, max: 6, statement_timeout: 10000}),
+    authorize: operatorAuthorization({issuerBaseURL, audience}),
+    authorizeActivation: requiredScopes('activate:webcam-replacements'),
+    activationEnabled: env.WEBCAM_REPLACEMENT_ACTIVATION_ENABLED === 'true',
+    probes,
+  }))
+}
+
+module.exports = {replacementRouter, mountReplacementApi, operatorAuthorization}

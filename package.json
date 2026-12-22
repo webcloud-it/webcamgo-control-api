@@ -9,7 +9,9 @@
   "dependencies": {
     "cors": "^2.8.5",
     "express": "^4.19.2",
+    "express-oauth2-jwt-bearer": "^1.11.0",
     "onvif": "^0.6.3",
+    "pg": "^8.23.1",
     "sharp": "^0.35.1",
     "undici": "^6.19.8"
   },
