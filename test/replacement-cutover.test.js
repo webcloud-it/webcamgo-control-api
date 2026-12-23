@@ -149,7 +149,7 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
       inspect: async () => ({serial_number: reportedSerial, model_number: 'Mockup Model',
         firmware_version: 'Mockup_15_14_13', rtsp_path: '/fixture'}),
       preview: async (connection, password, serial, kind) => {
-        assert.match(connection.host, /^198\.51\.100\./)
+        assert.match(connection.host, /^(198\.51\.100|192\.0\.2)\./)
         assert.equal(password, 'synthetic-only')
         assert.equal(serial, reportedSerial)
         assert.equal(kind, 'snapshot')
@@ -218,12 +218,23 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   }
 
   const {rows: [original]} = await db.query("SELECT id FROM public.webcams2 WHERE slug = 'second'")
+  await db.query(`UPDATE public.webcam_details SET mask_params_id = gen_random_uuid()
+    WHERE id = (SELECT webcam_details_id FROM public.webcams2 WHERE id = $1)`, [original.id])
   const before = await activeConfig(original.id)
   const prepared = await prepare(original, 'SITE-FIXTURE', '192.0.2.87', true)
   const {id, path, revision, password} = prepared
   const routerPassword = 'synthetic-router-password'
   assert.deepEqual(await activeConfig(original.id), before)
   await stage(id, password, routerPassword)
+  const capture = await fetch(`${api}/v1/replacements${path}/preview/snapshot-masked`, {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({phase: 'lab', revision}),
+  })
+  assert.equal(capture.status, 200)
+  assert.match(capture.headers.get('content-type'), /image\/png/)
+  assert.equal(capture.headers.get('cache-control'), 'private, no-store')
+  assert.equal((await sharp(Buffer.from(await capture.arrayBuffer())).metadata()).format, 'png')
+  assert.deepEqual(await activeConfig(original.id), before)
   const activation = {revision, accessId: id, installed: true, framingConfirmed: true, maskConfirmed: true}
   assert.equal((await request('POST', `${path}/activate`, {...activation, installed: false})).status, 400)
   assert.equal((await request('POST', `${path}/activate`, {...activation, accessId: before.access_id})).status, 409)

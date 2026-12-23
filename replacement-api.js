@@ -13,6 +13,7 @@ const {createSharedMonitoring} = require('./replacement-shared-monitoring')
 const idPattern = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const selectStatus = `SELECT s.*, original.slug AS original_slug, r.device_name AS reserved_router, r.certificate AS reserved_certificate,
     m.model_number, b.name AS manufacturer,
+    EXISTS (SELECT 1 FROM public.webcam_details d WHERE d.id = original.webcam_details_id AND d.mask_params_id IS NOT NULL) AS has_mask,
     EXISTS (SELECT 1 FROM webcam_replacement.staged_access(s.id) a WHERE nullif(a.password, '') IS NOT NULL) AS access_saved,
     CASE WHEN i.operation_id IS NOT NULL THEN (CASE WHEN i.synced_at IS NULL THEN 'pending' ELSE 'synced' END) END
       AS inventory_state,
@@ -45,6 +46,7 @@ const testCatalog = `SELECT t.id, t.slug, w.name || ' (test)' AS name, w.slug AS
     EXISTS (SELECT 1 FROM webcam_replacement.staged_access(t.id) a WHERE nullif(a.password, '') IS NOT NULL) AS access_saved,
     p.checked_at, coalesce(p.checks, '{}') AS checks,
     b.name AS manufacturer, m.model_number,
+    EXISTS (SELECT 1 FROM public.webcam_details d WHERE d.id = w.webcam_details_id AND d.mask_params_id IS NOT NULL) AS has_mask,
     t.lab->>'host' AS host, coalesce((t.lab->>'vpn')::boolean, false) AS vpn
   FROM webcam_replacement.test_instances t
   JOIN webcam_replacement.operations o ON o.id = t.id
@@ -213,6 +215,7 @@ function replacementRouter({
     const {rows: [instance]} = await db.query(`${testCatalog} AND t.slug = $1`, [slug])
     if (!instance) throw probeError('Istanza di collaudo non trovata', 404)
     res.json({...instance, monitor: monitoring ? await monitoring.status(instance) : null,
+      masked_snapshot_available: Boolean(instance.has_mask && renderMaskedSnapshot),
       traffic_history_enabled: Boolean(sharedMonitoring && instance.vpn),
       operational_monitor: sharedMonitoring ? await sharedMonitoring.status(instance.id, instance.revision) : null})
   }))
@@ -362,8 +365,10 @@ function replacementRouter({
 
   router.post('/:id/preview/:kind', asyncRoute(async (req, res) => {
     const kind = req.params.kind
-    if (kind !== 'video' && kind !== 'snapshot') throw probeError('Anteprima non trovata', 404)
+    const masked = kind === 'snapshot-masked'
+    if (!masked && kind !== 'video' && kind !== 'snapshot') throw probeError('Anteprima non trovata', 404)
     const row = await getStatus(req.params.id)
+    if (masked && (!renderMaskedSnapshot || !row.has_mask)) throw probeError('Maschera non disponibile', 404)
     const {revision, phase, password, installed} = req.body || {}
     editable(row, revision)
     if (phase === 'site' && installed !== true) throw probeError('Conferma l’installazione nella posizione definitiva')
@@ -374,12 +379,16 @@ function replacementRouter({
     const disconnect = new AbortController()
     res.on('close', () => disconnect.abort())
     const media = await runProbe(async () => {
-      try { return await probes.preview(connection, cameraPassword, row.hardware.serial_number, kind, disconnect.signal) }
+      try {
+        const raw = await probes.preview(connection, cameraPassword, row.hardware.serial_number,
+          masked ? 'snapshot' : kind, disconnect.signal)
+        return masked ? await renderMaskedSnapshot(row.original_slug, raw) : raw
+      }
       catch (error) { throw error.status ? error : probeError('Anteprima non disponibile', 422) }
     })
     const updated = await getStatus(row.id)
     editable(updated, revision)
-    res.type(kind === 'video' ? 'video/mp4' : 'image/jpeg').send(media)
+    res.type(kind === 'video' ? 'video/mp4' : masked ? 'image/png' : 'image/jpeg').send(media)
   }))
 
   router.post('/:id/site-frames', asyncRoute(async (req, res) => {

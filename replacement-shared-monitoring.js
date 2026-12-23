@@ -7,6 +7,16 @@ const {probeError} = require('./replacement-probes')
 const types = ['stream', 'snapshot', 'connectivity', 'mikrotik']
 const states = ['online', 'offline', 'stuck', 'na']
 const idPattern = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+const notificationDefaults = {
+  status_stream_notification_threshold: 3600,
+  status_stream_online_notify_stability: 300,
+  status_snapshot_notification_threshold: 1200,
+  status_snapshot_online_notify_stability: 1200,
+  status_connectivity_notification_threshold: 60,
+  status_connectivity_online_notify_stability: 60,
+  status_mikrotik_notification_threshold: 1800,
+  status_mikrotik_online_notify_stability: 60,
+}
 const stateQuery = `SELECT s.settings, s.armed_at,
     coalesce((SELECT jsonb_object_agg(type, to_jsonb(e)) FROM (
       SELECT DISTINCT ON (type) id,type,status,changed_on,notified,meta
@@ -34,7 +44,7 @@ function createSharedMonitoring({db, monitoring, token, routerPort}) {
 
   async function status(id, revision) {
     const {rows: [row]} = await db.query(stateQuery, [id, revision])
-    return row
+    return {...row, settings: {...notificationDefaults, ...row.settings}}
   }
 
   async function active(id) {

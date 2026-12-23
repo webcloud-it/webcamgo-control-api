@@ -63,6 +63,9 @@ test('ordinary checker transitions are private, opt-in and survive test instance
   const candidates = await (await fetch(endpoint, {headers: auth})).json()
   assert.equal(candidates[0].id, id)
   assert.equal(candidates[0].armed_at, null)
+  assert.equal(candidates[0].settings.status_stream_notification_threshold, 3600)
+  assert.equal(candidates[0].settings.status_stream_online_notify_stability, 300)
+  assert.equal(candidates[0].settings.status_snapshot_notification_threshold, 1200)
   assert.doesNotMatch(JSON.stringify(candidates), /withheld/)
 
   const offline = {revision, type: 'stream', status: 'offline', changed_on: new Date(Date.now() - 1000).toISOString()}
