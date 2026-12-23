@@ -8,6 +8,7 @@ const {fetch} = require('undici')
 const net = require('net')
 const sharp = require('sharp')
 const {mountReplacementApi} = require('./replacement-api')
+const {replacementOnvifConnector} = require('./replacement-onvif')
 
 const app = express()
 app.set('trust proxy', 1)
@@ -68,7 +69,7 @@ function requireApiKey(req, res, next) {
 }
 
 mountReplacementApi(app, {
-  connect: options => connectOnvif({...options, preserveAddress: true}),
+  connect: replacementOnvifConnector(connectOnvif, fetchWithBasicOrDigest),
   tcpPing,
   fetchCamera: fetchWithBasicOrDigest,
   renderMaskedSnapshot,
@@ -160,7 +161,8 @@ function buildDigestAuthHeader({method, url, user, pass, challenge, nc = '000000
 
 async function fetchWithBasicOrDigest(
   url,
-  {method = 'GET', user, pass, headers = {}, body, timeoutMs = 8000, redirect, requestSignal} = {}
+  {method = 'GET', user, pass, headers = {}, body, timeoutMs = 8000, redirect, requestSignal,
+    digestOnly = false} = {}
 ) {
   // 1) prova preemptive Basic (molte cam accettano)
   // 2) se 401 con Digest challenge -> retry Digest
@@ -179,7 +181,7 @@ async function fetchWithBasicOrDigest(
       redirect,
       headers: {
         ...commonHeaders,
-        ...(user && pass ? {Authorization: toBasicAuthHeader(user, pass)} : {}),
+        ...(!digestOnly && user && pass ? {Authorization: toBasicAuthHeader(user, pass)} : {}),
       },
       body,
     })
@@ -188,8 +190,13 @@ async function fetchWithBasicOrDigest(
 
     const wwwAuth = r.headers.get('www-authenticate') || ''
     if (looksLikeDigestChallenge(wwwAuth) && user && pass) {
-      await r.body?.cancel()
       const challenge = parseDigestChallenge(wwwAuth)
+      if (digestOnly && ((!challenge.realm || !challenge.nonce)
+        || (challenge.algorithm || 'MD5').toUpperCase() !== 'MD5'
+        || (challenge.qop && !challenge.qop.split(',').some(value => value.trim().toLowerCase() === 'auth')))) {
+        return r
+      }
+      await r.body?.cancel()
       const auth = buildDigestAuthHeader({method, url, user, pass, challenge})
       r = await fetch(url, {
         method,
@@ -202,7 +209,7 @@ async function fetchWithBasicOrDigest(
     }
 
     // fallback: se basic richiesto
-    if (/^basic/i.test(wwwAuth) && user && pass) {
+    if (!digestOnly && /^basic/i.test(wwwAuth) && user && pass) {
       await r.body?.cancel()
       r = await fetch(url, {
         method,

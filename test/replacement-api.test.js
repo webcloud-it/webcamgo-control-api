@@ -9,6 +9,7 @@ const {dirname, join} = require('node:path')
 const {test} = require('node:test')
 const express = require('express')
 const {Cam} = require('onvif')
+const {replacementOnvifConnector} = require('../replacement-onvif')
 const {Pool} = require('pg')
 const sharp = require('sharp')
 const {replacementRouter, operatorAuthorization} = require('../replacement-api')
@@ -168,6 +169,49 @@ test('connectivity and snapshot go to the configured endpoint and never use an a
       connectivity: true, onvif: true, rtsp: true, snapshot: true,
     }})
   }
+})
+
+test('replacement ONVIF retries rejected WS-UsernameToken with HTTP Digest on the configured origin', async t => {
+  const app = express()
+  const fixtures = join(dirname(require.resolve('onvif/package.json')), 'test', 'serverMockup')
+  const methods = ['GetSystemDateAndTime', 'GetServices', 'GetProfiles',
+    'GetVideoSources', 'GetDeviceInformation']
+  const seen = new Set()
+  app.post(/^\/onvif\//, express.text({type: '*/*'}), (req, res) => {
+    assert.doesNotMatch(req.body, /UsernameToken/)
+    const method = methods.find(name => req.get('Content-Type').includes(`/${name}"`))
+    if (!method) return res.sendStatus(400)
+    if (method !== 'GetSystemDateAndTime' && !req.get('Authorization')) {
+      return res.set('WWW-Authenticate', 'Digest realm="fixture", nonce="test", qop="auth"').sendStatus(401)
+    }
+    if (method !== 'GetSystemDateAndTime') assert.equal(req.get('Authorization'), 'Digest fixture')
+    seen.add(method)
+    const file = method === 'GetVideoSources' ? 'GetVideoSourcesEncoder' : method
+    const xml = readFileSync(join(fixtures, `${file}.xml`), 'utf8')
+      .replaceAll('http://192.168.68.111/', 'http://advertised.invalid/')
+      .replace('token="VideoSource0"', 'token="vidsrc0"')
+    res.type('application/soap+xml').send(xml)
+  })
+
+  const root = new URL(await serve(app, t))
+  const rejected = async () => { throw new Error('ONVIF SOAP Fault: sender is not authorized') }
+  const connect = replacementOnvifConnector(rejected, async (url, options) => {
+    assert.equal(url.origin, root.origin)
+    assert.equal(options.digestOnly, true)
+    assert.equal(options.redirect, 'error')
+    const request = {method: options.method, body: options.body, headers: options.headers,
+      redirect: options.redirect, signal: options.requestSignal}
+    const initial = await fetch(url, request)
+    if (initial.status !== 401) return initial
+    assert.match(initial.headers.get('www-authenticate'), /^Digest\b/)
+    await initial.body.cancel()
+    return fetch(url, {...request, headers: {...request.headers, Authorization: 'Digest fixture'}})
+  })
+  const camera = await connect({ip: root.hostname, port: Number(root.port), user: 'test', pass: 'fixture'})
+  const info = await new Promise((resolve, reject) =>
+    camera.getDeviceInformation((error, value) => error ? reject(error) : resolve(value)))
+  assert.equal(info.serialNumber, '00000000')
+  assert.deepEqual(seen, new Set(methods))
 })
 
 test('creates and resumes a private instance against the disposable PostgreSQL schema', {
