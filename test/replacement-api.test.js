@@ -177,14 +177,21 @@ test('replacement ONVIF retries rejected WS-UsernameToken with HTTP Digest on th
   const methods = ['GetSystemDateAndTime', 'GetServices', 'GetProfiles',
     'GetVideoSources', 'GetDeviceInformation']
   const seen = new Set()
+  let rejectedWsUsername = false
   app.post(/^\/onvif\//, express.text({type: '*/*'}), (req, res) => {
-    assert.doesNotMatch(req.body, /UsernameToken/)
     const method = methods.find(name => req.get('Content-Type').includes(`/${name}"`))
     if (!method) return res.sendStatus(400)
-    if (method !== 'GetSystemDateAndTime' && !req.get('Authorization')) {
+    const wsUsername = req.body.includes('UsernameToken')
+    if (wsUsername && method !== 'GetServices') {
+      rejectedWsUsername = true
+      return res.status(400).type('application/soap+xml').send(
+        '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:ter="http://www.onvif.org/ver10/error"><s:Body><s:Fault><s:Code><s:Value>s:Sender</s:Value><s:Subcode><s:Value>ter:NotAuthorized</s:Value></s:Subcode></s:Code><s:Reason><s:Text xml:lang="en">Access denied</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>'
+      )
+    }
+    if (!wsUsername && method !== 'GetSystemDateAndTime' && !req.get('Authorization')) {
       return res.set('WWW-Authenticate', 'Digest realm="fixture", nonce="test", qop="auth"').sendStatus(401)
     }
-    if (method !== 'GetSystemDateAndTime') assert.equal(req.get('Authorization'), 'Digest fixture')
+    if (!wsUsername && method !== 'GetSystemDateAndTime') assert.equal(req.get('Authorization'), 'Digest fixture')
     seen.add(method)
     const file = method === 'GetVideoSources' ? 'GetVideoSourcesEncoder' : method
     const xml = readFileSync(join(fixtures, `${file}.xml`), 'utf8')
@@ -194,8 +201,7 @@ test('replacement ONVIF retries rejected WS-UsernameToken with HTTP Digest on th
   })
 
   const root = new URL(await serve(app, t))
-  const rejected = async () => { throw new Error('ONVIF SOAP Fault: sender is not authorized') }
-  const connect = replacementOnvifConnector(rejected, async (url, options) => {
+  const connect = replacementOnvifConnector(async (url, options) => {
     assert.equal(url.origin, root.origin)
     assert.equal(options.digestOnly, true)
     assert.equal(options.redirect, 'error')
@@ -211,6 +217,7 @@ test('replacement ONVIF retries rejected WS-UsernameToken with HTTP Digest on th
   const info = await new Promise((resolve, reject) =>
     camera.getDeviceInformation((error, value) => error ? reject(error) : resolve(value)))
   assert.equal(info.serialNumber, '00000000')
+  assert.equal(rejectedWsUsername, true)
   assert.deepEqual(seen, new Set(methods))
 })
 

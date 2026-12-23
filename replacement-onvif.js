@@ -4,6 +4,28 @@ const {Cam} = require('onvif')
 const {parseSOAPString} = require('onvif/lib/utils')
 
 const maxSoapBytes = 2 * 1024 * 1024
+const notAuthorized = /<(?:[\w.-]+:)?Value>\s*(?:[\w.-]+:)?NotAuthorized\s*</i
+
+function connectWithWsUsername({ip, port, user, pass}) {
+  const camera = new Cam({
+    hostname: ip, port, username: user, password: pass,
+    preserveAddress: true, autoconnect: false, timeout: 8000,
+  })
+  let authorizationRejected = false
+  const inspectFault = (xml, status) => {
+    authorizationRejected ||= status === 401
+      || ((status === 400 || status === 500) && notAuthorized.test(xml))
+  }
+  camera.on('rawResponse', inspectFault)
+  return new Promise((resolve, reject) => {
+    camera.connect(error => {
+      camera.removeListener('rawResponse', inspectFault)
+      if (!error) return resolve(camera)
+      if (!authorizationRejected) return reject(error)
+      reject(Object.assign(new Error('ONVIF authorization rejected'), {code: 'ONVIF_NOT_AUTHORIZED'}))
+    })
+  })
+}
 
 async function readSoap(response) {
   if (!response.ok || !response.body) {
@@ -59,12 +81,12 @@ function connectWithDigest({ip, port, user, pass}, fetchCamera) {
   })
 }
 
-function replacementOnvifConnector(connect, fetchCamera) {
+function replacementOnvifConnector(fetchCamera) {
   return async options => {
     try {
-      return await connect({...options, preserveAddress: true})
+      return await connectWithWsUsername(options)
     } catch (error) {
-      if (!/\b(?:not[\s-]*authorized|unauthorized)\b/i.test(error?.message || '')) throw error
+      if (error?.code !== 'ONVIF_NOT_AUTHORIZED') throw error
       return connectWithDigest(options, fetchCamera)
     }
   }

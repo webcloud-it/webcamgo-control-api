@@ -69,7 +69,7 @@ function requireApiKey(req, res, next) {
 }
 
 mountReplacementApi(app, {
-  connect: replacementOnvifConnector(connectOnvif, fetchWithBasicOrDigest),
+  connect: replacementOnvifConnector(fetchWithBasicOrDigest),
   tcpPing,
   fetchCamera: fetchWithBasicOrDigest,
   renderMaskedSnapshot,
