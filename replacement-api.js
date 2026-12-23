@@ -430,7 +430,7 @@ function mountReplacementApi(app, dependencies, env = process.env) {
         }),
       })
       setInterval(cutovers.processPending, 5000).unref()
-      if (env.WEBCAM_REPLACEMENT_PRIVATE_MONITORING === 'true' && env.WEBCAM_REPLACEMENT_LAB_CIDRS && env.WEBCAM_REPLACEMENT_SITE_CIDRS) {
+      if (env.WEBCAM_REPLACEMENT_PRIVATE_MONITORING === 'true') {
         monitoring = createReplacementMonitoring({db, encoders, probes, checkRoute,
           readTraffic: dependencies.readTraffic, routerPort: Number(env.WEBCAM_REPLACEMENT_ROUTER_PORT || 80)})
         setInterval(() => void monitoring.reconcile().catch(() => console.warn('Private replacement monitoring unavailable')), 20000).unref()
