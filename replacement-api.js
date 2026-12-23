@@ -11,6 +11,7 @@ const {makeLiveMedia} = require('./replacement-live-media')
 const idPattern = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const selectStatus = `SELECT s.*, r.device_name AS reserved_router, r.certificate AS reserved_certificate,
     m.model_number, b.name AS manufacturer,
+    EXISTS (SELECT 1 FROM webcam_replacement.staged_access(s.id) a WHERE nullif(a.password, '') IS NOT NULL) AS access_saved,
     CASE WHEN c.operation_id IS NOT NULL THEN jsonb_build_object(
       'phase', c.phase, 'detail', c.detail, 'failure', c.failure,
       'snapshot_mode', c.snapshot_mode, 'updated_at', c.updated_at
@@ -32,6 +33,20 @@ const allowedFields = [
   'mikrotik_vpn_ip','mikrotik_winbox_port','mikrotik_user','mikrotik_vpn_cert',
 ]
 const modes = new Set(['direct', 'existing', 'new'])
+const testCatalog = `SELECT t.id, t.slug, w.name || ' (test)' AS name, w.slug AS original_slug,
+    t.revision, o.state,
+    (t.lab IS NOT NULL AND t.hardware IS NOT NULL) AS configured,
+    EXISTS (SELECT 1 FROM webcam_replacement.staged_access(t.id) a WHERE nullif(a.password, '') IS NOT NULL) AS access_saved,
+    p.checked_at, coalesce(p.checks, '{}') AS checks,
+    b.name AS manufacturer, m.model_number,
+    t.lab->>'host' AS host, coalesce((t.lab->>'vpn')::boolean, false) AS vpn
+  FROM webcam_replacement.test_instances t
+  JOIN webcam_replacement.operations o ON o.id = t.id
+  JOIN public.webcams2 w ON w.id = o.webcam_id
+  LEFT JOIN webcam_replacement.probes p ON p.instance_id = t.id AND p.phase = 'lab' AND p.revision = t.revision
+  LEFT JOIN public.webcam_models m ON m.id = (t.hardware->>'webcam_models_id')::uuid
+  LEFT JOIN public.webcam_brands b ON b.id = m.webcam_brands_id
+  WHERE o.state IN ('preparing', 'awaiting_live_checks')`
 
 function uuid(value) {
   if (typeof value !== 'string' || !idPattern.test(value)) throw probeError('Identificativo non valido')
@@ -136,6 +151,17 @@ function replacementRouter({
     return result?.password
   }
 
+  async function probePasswords(row, connection, supplied, suppliedRouter) {
+    const camera = credential(supplied, false)
+    const router = credential(suppliedRouter, false)
+    const {rows: [staged]} = !camera || (connection?.vpn && !router)
+      ? await db.query('SELECT password, router_password FROM webcam_replacement.staged_access($1::uuid)', [row.id])
+      : {rows: []}
+    const resolvedCamera = camera || staged?.password
+    if (!resolvedCamera) throw probeError('Salva le credenziali della nuova webcam nella preparazione', 409)
+    return {camera: resolvedCamera, router: await routerPassword(row, connection, router || staged?.router_password)}
+  }
+
   router.get('/webcams', asyncRoute(async (req, res) => {
     const result = await db.query(`SELECT w.id, w.slug, w.name, o.id AS operation_id,
         previous.id AS last_operation_id
@@ -150,6 +176,21 @@ function replacementRouter({
       WHERE d.webcam_access_id IS NOT NULL AND ($1::uuid IS NULL OR w.id = $1::uuid)
       ORDER BY w.name, w.id`, [req.query.webcamId ? uuid(req.query.webcamId) : null])
     res.json(result.rows)
+  }))
+
+  router.get('/test-instances', asyncRoute(async (req, res) => {
+    const {rows} = await db.query(`${testCatalog} ORDER BY name, t.id`)
+    res.json(rows)
+  }))
+
+  router.get('/test-instances/:slug', asyncRoute(async (req, res) => {
+    const {slug} = req.params
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) || slug.length > 200) {
+      throw probeError('Istanza di collaudo non trovata', 404)
+    }
+    const {rows: [instance]} = await db.query(`${testCatalog} AND t.slug = $1`, [slug])
+    if (!instance) throw probeError('Istanza di collaudo non trovata', 404)
+    res.json(instance)
   }))
 
   router.post('/', asyncRoute(async (req, res) => {
@@ -204,7 +245,7 @@ function replacementRouter({
     if (lab.vpn && (mode !== 'new' || lab.mikrotik_vpn_cert !== row.reserved_certificate)) {
       throw probeError('Il collaudo in ufficio richiede un profilo VPN riservato e distinto da quello in servizio')
     }
-    const password = credential(req.body.password)
+    const password = credential(req.body.password, false) || (await probePasswords(row, lab)).camera
     const info = await runProbe(async () => {
       try { return await probes.inspect(lab, password) }
       catch { throw probeError('Rilevamento ONVIF non riuscito sulla webcam di collaudo', 422) }
@@ -239,10 +280,9 @@ function replacementRouter({
     if (phase === 'site' && installed !== true) throw probeError('Conferma l’installazione nella posizione definitiva')
     const connection = phaseConnection(row, phase)
     checkRoute(connection, phase)
-    const cameraPassword = credential(password)
-    const routerSecret = await routerPassword(row, connection, supplied)
+    const secrets = await probePasswords(row, connection, password, supplied)
     const result = await runProbe(() => probes.verify(
-      connection, cameraPassword, routerSecret, AbortSignal.timeout(28000)
+      connection, secrets.camera, secrets.router, AbortSignal.timeout(28000)
     ))
     await db.query('SELECT webcam_replacement.record_probe($1::uuid,$2::integer,$3,$4,$5::jsonb)',
       [row.id, revision, phase, result.serial, result.checks])
@@ -259,7 +299,7 @@ function replacementRouter({
     const connection = phaseConnection(row, phase)
     if (!connection) throw probeError('Salva la configurazione prima di aprire l’anteprima', 409)
     checkRoute(connection, phase)
-    const cameraPassword = credential(password)
+    const cameraPassword = credential(password, false) || (await probePasswords(row, connection)).camera
     const disconnect = new AbortController()
     res.on('close', () => disconnect.abort())
     const media = await runProbe(async () => {

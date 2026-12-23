@@ -64,6 +64,12 @@ test('only an authorized nominative operator can fetch media by private UUID', a
   app.use('/v1/replacements', replacementRouter({
     db: {query: async (sql, args) => {
       calls.push({sql, args})
+      if (sql.includes('ORDER BY name, t.id') || args?.[0] === slug) {
+        return {rows: [{id, slug, name: 'Fixture camera (test)', access_saved: true}]}
+      }
+      if (sql.startsWith('SELECT password, router_password') && args?.[0] === id) {
+        return {rows: [{password: 'fixture-camera-password'}]}
+      }
       return {rows: args?.[0] === id ? [status] : []}
     }},
     authorize: operatorAuthorization({issuer, jwksUri: `${issuer}/keys`, audience}),
@@ -92,8 +98,18 @@ test('only an authorized nominative operator can fetch media by private UUID', a
   }
   assert.equal(previewCalls, 0)
   assert.equal(calls.length, 0)
+  for (const suffix of ['', `/${slug}`]) {
+    const url = `${root}/v1/replacements/test-instances${suffix}`
+    assert.equal((await fetch(url)).status, 401)
+    assert.equal((await fetch(url, {headers: {Authorization: `Bearer ${token(issuer, {'https://webcloud.it/jwt/claims': {roles: ['user']}})}`}})).status, 403)
+    const response = await fetch(url, {headers: {Authorization: `Bearer ${operator}`}})
+    const body = await response.json()
+    assert.equal((suffix ? body : body[0]).id, id)
+    assert.equal(response.headers.get('cache-control'), 'private, no-store')
+    assert.doesNotMatch(JSON.stringify(body), /fixture-camera-password/)
+  }
   for (const [kind, type] of [['video', 'video/mp4'], ['snapshot', 'image/jpeg']]) {
-    const response = await post(root, privatePath + kind, payload, operator)
+    const response = await post(root, privatePath + kind, {phase: 'lab', revision: 3}, operator)
     assert.equal(response.status, 200)
     assert.match(response.headers.get('content-type'), new RegExp(type))
     assert.equal(response.headers.get('cache-control'), 'private, no-store')
