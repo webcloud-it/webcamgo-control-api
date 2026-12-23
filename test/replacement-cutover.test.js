@@ -11,6 +11,7 @@ const {replacementRouter, probeRoutes} = require('../replacement-api')
 const {makeLiveMedia, parsePlaylist} = require('../replacement-live-media')
 const {createCutovers, encoderClients, sourceRevision} = require('../replacement-cutover')
 const {createReplacementDatabase} = require('../replacement-hasura')
+const {createReplacementMonitoring} = require('../replacement-monitoring')
 
 test('live HLS segments stay on the configured service and only advancing segments qualify', () => {
   const service = new URL('http://127.0.0.1:8080/fixture/playlist.m3u8')
@@ -108,14 +109,52 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   })
   const app = express()
   app.use(express.json())
+  let monitoredHost
+  const monitoring = createReplacementMonitoring({
+    db: hasura,
+    encoders: {
+      privateHost: names => names[0],
+      async privateRequest(_, __, {method, file, body}) {
+        if (method === 'DELETE') return Response.json({})
+        if (method === 'PUT') {
+          monitoredHost = body.access.host
+          return Response.json({ready: true})
+        }
+        assert.equal(file, 'index.m3u8')
+        const content = '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:4,\nsegment-0000000001.m4s\n'
+        return new Response(content, {headers: {'content-length': Buffer.byteLength(content)}})
+      },
+    },
+    probes: {
+      validate() {},
+      inspect: async () => ({serial_number: reportedSerial, snapshot_path: '/snapshot'}),
+      snapshot: async () => jpeg,
+      network: async () => ({connectivity: true}),
+    },
+  })
   app.use('/v1/replacements', replacementRouter({
-    db: hasura, cutovers, activationEnabled: true,
-    authorize(req, res, next) { req.auth = {payload: {sub: 'fixture-operator'}}; next() },
+    db: hasura, cutovers, activationEnabled: true, monitoring, siteReviewRequired: true,
+    authorize(req, res, next) {
+      req.auth = {payload: {sub: req.get('Fixture-operator') || 'fixture-field-operator'}}
+      next()
+    },
+    async renderMaskedSnapshot(slug, captured) {
+      assert.ok(['second', 'restoration-case'].includes(slug))
+      assert.deepEqual(captured, jpeg)
+      return sharp(captured).negate().png().toBuffer()
+    },
     checkRoute: probeRoutes('192.0.2.0/24', '198.51.100.0/24'),
     probes: {
       validate() {},
       inspect: async () => ({serial_number: reportedSerial, model_number: 'Mockup Model',
         firmware_version: 'Mockup_15_14_13', rtsp_path: '/fixture'}),
+      preview: async (connection, password, serial, kind) => {
+        assert.match(connection.host, /^198\.51\.100\./)
+        assert.equal(password, 'synthetic-only')
+        assert.equal(serial, reportedSerial)
+        assert.equal(kind, 'snapshot')
+        return jpeg
+      },
       verify: async connection => ({serial: reportedSerial, checks: {
         connectivity: true, onvif: true, rtsp: true, snapshot: true,
         ...(connection.vpn ? {vpn: true, mikrotik: true} : {}),
@@ -123,8 +162,9 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
     },
   }))
   const api = await serve(app, t)
-  async function request(method, path, body) {
-    const response = await fetch(`${api}/v1/replacements${path}`, {method, headers: {'Content-Type': 'application/json'},
+  async function request(method, path, body, operator = 'fixture-field-operator') {
+    const response = await fetch(`${api}/v1/replacements${path}`, {method,
+      headers: {'Content-Type': 'application/json', 'Fixture-operator': operator},
       body: body === undefined ? undefined : JSON.stringify(body)})
     return {status: response.status, data: await response.json()}
   }
@@ -184,7 +224,7 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   const routerPassword = 'synthetic-router-password'
   assert.deepEqual(await activeConfig(original.id), before)
   await stage(id, password, routerPassword)
-  const activation = {revision, accessId: id, installed: true}
+  const activation = {revision, accessId: id, installed: true, framingConfirmed: true, maskConfirmed: true}
   assert.equal((await request('POST', `${path}/activate`, {...activation, installed: false})).status, 400)
   assert.equal((await request('POST', `${path}/activate`, {...activation, accessId: before.access_id})).status, 409)
   assert.equal(encoderRequests.length, 0)
@@ -193,16 +233,37 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   assert.equal((await fetch(`${mediaOrigin}/hls/${prepared.slug}/playlist.m3u8`)).status, 404)
   assert.equal((await fetch(`${mediaOrigin}/snapshots/${prepared.slug}.jpg`)).status, 404)
   assert.equal((await db.query('SELECT id FROM public.webcams2 WHERE id = $1 OR slug = $2', [id, prepared.slug])).rowCount, 0)
+  await monitoring.reconcile()
+  assert.equal(monitoredHost, '192.0.2.87')
+  assert.equal((await request('POST', `${path}/site-frames`, {installed: true, revision})).status, 409)
+  assert.equal((await request('POST', `${path}/verify`, {phase: 'site', revision, installed: false})).status, 400)
+  assert.equal((await request('POST', `${path}/verify`, {phase: 'site', revision, installed: true})).status, 200)
+  await monitoring.reconcile()
+  assert.equal(monitoredHost, '198.51.100.87')
+  assert.equal((await request('GET', path)).data.site_live_ready, true)
+  const live = await fetch(`${api}/v1/replacements${path}/site-media/index.m3u8`)
+  assert.equal(live.status, 200)
+  assert.equal(live.headers.get('cache-control'), 'private, no-store')
+  assert.match(await live.text(), /segment-0000000001/)
+  const frames = await request('POST', `${path}/site-frames`, {installed: true, revision})
+  assert.equal(frames.status, 200)
+  assert.deepEqual(Buffer.from(frames.data.image, 'base64'), jpeg)
+  assert.equal((await sharp(Buffer.from(frames.data.masked, 'base64')).metadata()).format, 'png')
+  assert.equal((await request('POST', `${path}/activate`, activation, 'fixture-another-operator')).status, 409)
+  assert.equal((await request('POST', `${path}/activate`, {...activation, maskConfirmed: false})).status, 409)
   reportedSerial = 'WRONG-DEVICE'
   assert.equal((await request('POST', `${path}/activate`, activation)).status, 409)
   assert.deepEqual(await activeConfig(original.id), before)
   assert.equal(encoderRequests.filter(entry => entry.path.endsWith('/reload')).length, 0)
   reportedSerial = 'SITE-FIXTURE'
+  assert.equal((await request('POST', `${path}/verify`, {phase: 'site', revision, installed: true})).status, 200)
+  assert.equal((await request('POST', `${path}/site-frames`, {installed: true, revision})).status, 200)
   const activated = await request('POST', `${path}/activate`, activation)
   assert.equal(activated.status, 200, JSON.stringify(activated.data))
   assert.equal(activated.data.cutover.phase, 'encoder')
   assert.equal((await activeConfig(original.id)).access.host, '198.51.100.87')
   assert.equal((await activeConfig(original.id)).access_id, before.access_id)
+  assert.equal((await activeConfig(original.id)).details, before.details)
   assert.equal((await activeConfig(original.id)).access.mikrotik_vpn_cert, 'wgo-m321.vpn-certs.webcamgo.com')
   const {rows: [archive]} = await db.query(
     'SELECT original, previous_access_id FROM webcam_replacement.operations WHERE id = $1', [id]
@@ -212,6 +273,7 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   assert.equal(Object.hasOwn(activated.data, 'previous_access_id'), false)
   assert.notEqual(archive.previous_access_id, before.access_id)
   assert.equal((await db.query('SELECT 1 FROM public.webcam_access WHERE id = $1', [id])).rowCount, 1)
+  assert.equal((await db.query('SELECT 1 FROM webcam_replacement.inventory_updates WHERE operation_id = $1', [id])).rowCount, 0)
   await cutovers.advance(id)
   assert.equal((await request('GET', path)).data.cutover.detail, 'snapshot_not_fresh')
   assert.equal((await db.query('SELECT 1 FROM webcam_replacement.test_instances WHERE id = $1', [id])).rowCount, 1)
@@ -224,6 +286,19 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   const end = (await request('GET', path)).data
   assert.equal(end.state, 'completed')
   assert.equal(end.cutover.snapshot_mode, 'public')
+  assert.equal(end.inventory_state, 'pending')
+  const {status: claimed, data: update} = await request('POST', `${path}/inventory`, {})
+  assert.equal(claimed, 200)
+  assert.equal(update.serial, 'SITE-FIXTURE')
+  assert.equal(update.address, '198.51.100.87')
+  assert.equal(update.router, 'wgo-m321')
+  assert.equal((await request('POST', `${path}/inventory`, {})).status, 409)
+  await request('POST', `${path}/inventory`, {lease: update.lease, synced: false})
+  const retried = await request('POST', `${path}/inventory`, {})
+  assert.equal(retried.status, 200)
+  assert.notEqual(retried.data.lease, update.lease)
+  assert.equal((await request('POST', `${path}/inventory`, {lease: update.lease, synced: true})).status, 409)
+  assert.equal((await request('POST', `${path}/inventory`, {lease: retried.data.lease, synced: true})).data.inventory_state, 'synced')
   const catalog = await request('GET', `/webcams?webcamId=${original.id}`)
   assert.equal(catalog.data[0].operation_id, null)
   assert.equal(catalog.data[0].last_operation_id, id)
@@ -249,9 +324,14 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   const previous = await activeConfig(other.id)
   const failed = await prepare(other, 'RESTORE-FIXTURE', '192.0.2.92')
   await stage(failed.id, failed.password)
+  assert.equal((await request('POST', `${failed.path}/verify`, {
+    phase: 'site', revision: failed.revision, installed: true,
+  })).status, 200)
+  await monitoring.reconcile()
+  assert.equal((await request('POST', `${failed.path}/site-frames`, {installed: true, revision: failed.revision})).status, 200)
   snapshotFresh = false
   const result = await request('POST', `${failed.path}/activate`, {
-    revision: failed.revision, accessId: failed.id, installed: true,
+    ...activation, revision: failed.revision, accessId: failed.id,
   })
   assert.equal(result.status, 200, JSON.stringify(result.data))
   await cutovers.advance(failed.id)
@@ -267,6 +347,7 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   await cutovers.advance(failed.id)
   assert.equal((await request('GET', failed.path)).data.cutover.phase, 'restored')
   assert.equal((await db.query('SELECT 1 FROM webcam_replacement.test_instances WHERE id = $1', [failed.id])).rowCount, 1)
+  assert.equal((await db.query('SELECT 1 FROM webcam_replacement.inventory_updates WHERE operation_id = $1', [failed.id])).rowCount, 0)
   assert.ok(encoderRequests.some(entry => entry.body?.generation === `${failed.id}:restore`))
   for (const password of [prepared.password, routerPassword, previous.access.password]) {
     assert.ok(statements.every(sql => !sql.includes(password) && !sql.includes(Buffer.from(password).toString('base64'))))

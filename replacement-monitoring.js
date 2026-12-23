@@ -3,19 +3,27 @@
 const {createHash} = require('node:crypto')
 const {probeError} = require('./replacement-probes')
 
-const sources = `SELECT t.id, t.revision, t.lab, t.hardware->>'serial_number' AS serial,
+const sources = `SELECT t.id, t.revision,
+    CASE p.phase WHEN 'site' THEN t.target ELSE t.lab END AS lab, p.phase,
+    t.hardware->>'serial_number' AS serial,
     a.password, a.router_password, a.version, e.height, e.fps, e.bitrate,
     webcam_replacement.encoder_hosts(o.webcam_id) AS encoders
   FROM webcam_replacement.test_instances t
   JOIN webcam_replacement.operations o ON o.id = t.id
-  JOIN webcam_replacement.probes p ON p.instance_id = t.id AND p.phase = 'lab' AND p.revision = t.revision
+  JOIN LATERAL (
+    SELECT phase, serial, checks FROM webcam_replacement.probes
+    WHERE instance_id = t.id AND revision = t.revision AND (
+      phase = 'lab' OR (phase = 'site' AND checked_at > now() - interval '30 minutes'))
+      AND checks @> '{"connectivity":true,"onvif":true,"rtsp":true,"snapshot":true}'::jsonb
+      AND (NOT coalesce((CASE phase WHEN 'site' THEN t.target ELSE t.lab END->>'vpn')::boolean, false)
+        OR checks @> '{"vpn":true,"mikrotik":true}'::jsonb)
+    ORDER BY (phase = 'site') DESC LIMIT 1
+  ) p ON true
   JOIN LATERAL webcam_replacement.staged_access(t.id) a ON nullif(a.password, '') IS NOT NULL
   LEFT JOIN public.encoding_params e ON e.id = coalesce(
     (t.profiles->>'encoding_params_id')::uuid, (o.original->>'encoding_params_id')::uuid)
   WHERE o.state = 'preparing' AND t.lab IS NOT NULL AND p.serial = t.hardware->>'serial_number'
-    AND p.checks @> '{"connectivity":true,"onvif":true,"rtsp":true,"snapshot":true}'::jsonb
-    AND (NOT (t.lab->>'vpn')::boolean OR p.checks @> '{"vpn":true,"mikrotik":true}'::jsonb)
-  ORDER BY o.created_at, t.id LIMIT 2`
+  ORDER BY (p.phase = 'site') DESC, o.created_at, t.id LIMIT 2`
 
 const assets = /^(index\.m3u8|init\.mp4|segment-\d{10}\.m4s|snapshot\.jpg)$/
 
@@ -63,16 +71,17 @@ function createReplacementMonitoring({db, encoders, probes, checkRoute = () => {
       await Promise.all([...live.keys()].filter(id => !ids.has(id)).map(stop))
       await Promise.all(rows.map(async row => {
         const {id, lab, revision} = row
+        const phase = row.phase || 'lab'
         const host = encoders.privateHost(row.encoders || [])
         if (!host) return
-        try { checkRoute(lab, 'lab'); probes.validate(lab) }
+        try { checkRoute(lab, phase); probes.validate(lab) }
         catch { await stop(id); return }
         const time = now()
         const encoding = {height: row.height ?? 720, fps: row.fps ?? 15, bitrate: row.bitrate ?? 1600}
-        const generation = createHash('sha256').update(JSON.stringify([id, revision, row.version, host, encoding])).digest('hex')
+        const generation = createHash('sha256').update(JSON.stringify([id, revision, row.version, host, encoding, phase])).digest('hex')
         const previous = live.get(id)
         if (previous && previous.generation !== generation) await stop(id)
-        const state = live.get(id) || {host, generation, encoding, ready: false, revision, sampledAt: 0, traffic: []}
+        const state = live.get(id) || {host, generation, encoding, ready: false, revision, phase, sampledAt: 0, traffic: []}
         const due = !state.sampledAt || time - state.sampledAt >= 60000
         const checks = due ? await sample(row, state, time) : null
         if (checks?.onvif === false) {
@@ -119,11 +128,17 @@ function createReplacementMonitoring({db, encoders, probes, checkRoute = () => {
     }
   }
 
-  async function media(row, file) {
+  function siteReady(row) {
+    const state = live.get(row.id)
+    return row.state === 'preparing' && state?.revision === row.revision && state.phase === 'site' && state.ready
+  }
+
+  async function media(row, file, site = false) {
     const state = live.get(row.id)
     if (!assets.test(file) || !state || state.revision !== row.revision || row.state !== 'preparing') {
       throw probeError('Media privato non disponibile', 404)
     }
+    if (site && !siteReady(row)) throw probeError('Live sul posto non ancora disponibile', 404)
     if (file === 'snapshot.jpg') {
       if (!state.image) throw probeError('Fotogramma di collaudo non ancora disponibile', 404)
       return {type: 'image/jpeg', data: state.image}
@@ -147,7 +162,7 @@ function createReplacementMonitoring({db, encoders, probes, checkRoute = () => {
     return {type: file === 'index.m3u8' ? 'application/vnd.apple.mpegurl' : 'video/mp4', data}
   }
 
-  return {reconcile, status, media, stop}
+  return {reconcile, status, siteReady, media, stop}
 }
 
 module.exports = {createReplacementMonitoring}

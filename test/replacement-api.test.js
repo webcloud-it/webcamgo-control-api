@@ -117,6 +117,10 @@ test('only an authorized nominative operator can fetch media by private UUID', a
   }
   const activationPath = `/v1/replacements/${id}/activate`
   assert.equal((await post(root, activationPath, {installed: true}, operator)).status, 409)
+  assert.equal((await post(root, `/v1/replacements/${id}/site-frames`, {installed: true, revision: 3})).status, 401)
+  for (const file of ['index.m3u8', 'init.mp4', 'segment-0000000001.m4s', 'snapshot.jpg']) {
+    assert.equal((await fetch(`${root}/v1/replacements/${id}/site-media/${file}`)).status, 401)
+  }
 })
 
 test('connectivity and snapshot go to the configured endpoint and never use an advertised host', async t => {

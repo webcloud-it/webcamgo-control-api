@@ -10,18 +10,22 @@ const {makeLiveMedia} = require('./replacement-live-media')
 const {createReplacementMonitoring} = require('./replacement-monitoring')
 
 const idPattern = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
-const selectStatus = `SELECT s.*, r.device_name AS reserved_router, r.certificate AS reserved_certificate,
+const selectStatus = `SELECT s.*, original.slug AS original_slug, r.device_name AS reserved_router, r.certificate AS reserved_certificate,
     m.model_number, b.name AS manufacturer,
     EXISTS (SELECT 1 FROM webcam_replacement.staged_access(s.id) a WHERE nullif(a.password, '') IS NOT NULL) AS access_saved,
+    CASE WHEN i.operation_id IS NOT NULL THEN (CASE WHEN i.synced_at IS NULL THEN 'pending' ELSE 'synced' END) END
+      AS inventory_state,
     CASE WHEN c.operation_id IS NOT NULL THEN jsonb_build_object(
       'phase', c.phase, 'detail', c.detail, 'failure', c.failure,
       'snapshot_mode', c.snapshot_mode, 'updated_at', c.updated_at
     ) END AS cutover
   FROM webcam_replacement.status s
+  JOIN public.webcams2 original ON original.id = s.webcam_id
   LEFT JOIN webcam_replacement.vpn_reservations r ON r.instance_id = s.id
   LEFT JOIN public.webcam_models m ON m.id = (s.hardware->>'webcam_models_id')::uuid
   LEFT JOIN public.webcam_brands b ON b.id = m.webcam_brands_id
-  LEFT JOIN webcam_replacement.cutovers c ON c.operation_id = s.id`
+  LEFT JOIN webcam_replacement.cutovers c ON c.operation_id = s.id
+  LEFT JOIN webcam_replacement.inventory_updates i ON i.operation_id = s.id`
 const resumableOperation = `SELECT o.id FROM webcam_replacement.operations o
   LEFT JOIN webcam_replacement.cutovers c ON c.operation_id = o.id
   WHERE o.webcam_id = w.id AND (
@@ -110,10 +114,12 @@ function probeRoutes(office, destination) {
 }
 
 function replacementRouter({
-  db, authorize, probes, cutovers, monitoring, activationEnabled = false, checkRoute = () => {},
+  db, authorize, probes, cutovers, monitoring, renderMaskedSnapshot, siteReviewRequired = false,
+  activationEnabled = false, checkRoute = () => {},
 }) {
   const router = express.Router()
   const runProbe = limitWork(4)
+  const maskReviews = new Map()
 
   router.use((req, res, next) => {
     res.set({'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'})
@@ -124,7 +130,21 @@ function replacementRouter({
   async function getStatus(id, database = db) {
     const {rows: [row]} = await database.query(`${selectStatus} WHERE s.id = $1::uuid`, [uuid(id)])
     if (!row) throw probeError('Sostituzione non trovata', 404)
-    return {...row, activation_enabled: Boolean(activationEnabled && cutovers)}
+    return {...row, activation_enabled: Boolean(activationEnabled && cutovers),
+      site_live_ready: Boolean(monitoring?.siteReady?.(row))}
+  }
+
+  function verifiedSite(row) {
+    const proof = row.probes?.site
+    const required = ['connectivity', 'onvif', 'rtsp', 'snapshot']
+    if (row.target?.vpn) required.push('vpn', 'mikrotik')
+    const checkedAt = Date.parse(proof?.checked_at)
+    if (!row.target || !row.hardware?.serial_number || proof?.serial !== row.hardware.serial_number
+      || !Number.isFinite(checkedAt) || Date.now() - checkedAt > 30 * 60 * 1000
+      || !required.every(key => proof.checks?.[key] === true)) {
+      throw probeError('Esegui le verifiche sul posto prima di proseguire', 409)
+    }
+    return proof.checked_at
   }
 
   function editable(row, revision) {
@@ -198,6 +218,14 @@ function replacementRouter({
     if (!monitoring) throw probeError('Monitoraggio privato non disponibile', 404)
     const row = await getStatus(req.params.id)
     const result = await monitoring.media(row, req.params.file)
+    res.type(result.type).send(result.data)
+  }))
+
+  router.get('/:id/site-media/:file', asyncRoute(async (req, res) => {
+    if (!monitoring) throw probeError('Live sul posto non disponibile', 404)
+    const row = await getStatus(req.params.id)
+    verifiedSite(row)
+    const result = await monitoring.media(row, req.params.file, true)
     res.type(result.type).send(result.data)
   }))
 
@@ -319,12 +347,43 @@ function replacementRouter({
     res.type(kind === 'video' ? 'video/mp4' : 'image/jpeg').send(media)
   }))
 
+  router.post('/:id/site-frames', asyncRoute(async (req, res) => {
+    const row = await getStatus(req.params.id)
+    if (req.body?.installed !== true) throw probeError('Conferma l’installazione nella posizione definitiva')
+    editable(row, req.body.revision)
+    const checkedAt = verifiedSite(row)
+    if (!renderMaskedSnapshot) throw probeError('Anteprima della maschera non disponibile', 409)
+    checkRoute(row.target, 'site')
+    const key = `${row.id}:${req.auth.payload.sub}`
+    maskReviews.delete(key)
+    const {camera} = await probePasswords(row, row.target)
+    const result = await runProbe(async () => {
+      try {
+        const image = await probes.preview(row.target, camera, row.hardware.serial_number, 'snapshot', AbortSignal.timeout(14000))
+        const masked = await renderMaskedSnapshot(row.original_slug, image)
+        return {image: image.toString('base64'), masked: masked.toString('base64')}
+      } catch { throw probeError('Confronto della maschera non riuscito. Riprova dopo aver verificato il fotogramma sul posto.', 422) }
+    })
+    const current = await getStatus(row.id)
+    editable(current, row.revision)
+    if (verifiedSite(current) !== checkedAt) throw probeError('La verifica sul posto è cambiata. Riapri il confronto.', 409)
+    for (const [entry, review] of maskReviews) if (Date.now() - review.time > 30 * 60 * 1000) maskReviews.delete(entry)
+    maskReviews.set(key, {checkedAt, time: Date.now()})
+    res.json(result)
+  }))
+
   router.post('/:id/activate', asyncRoute(async (req, res) => {
     if (!activationEnabled || !cutovers) throw probeError('Attivazione non abilitata in questo ambiente', 409)
     const row = await getStatus(req.params.id)
     if (row.state === 'awaiting_live_checks' || row.state === 'completed') return res.json(row)
     if (req.body?.installed !== true) throw probeError('Conferma l’installazione nella posizione definitiva')
     editable(row, req.body.revision)
+    if (siteReviewRequired) {
+      const checkedAt = verifiedSite(row)
+      const review = maskReviews.get(`${row.id}:${req.auth.payload.sub}`)
+      if (req.body?.framingConfirmed !== true || req.body?.maskConfirmed !== true || review?.checkedAt !== checkedAt
+        || !monitoring?.siteReady?.(row)) throw probeError('Apri il live sul posto e conferma inquadratura e maschera', 409)
+    }
     if (row.reserved_certificate && row.target?.mikrotik_vpn_cert !== row.reserved_certificate) {
       throw probeError('La configurazione finale deve includere il profilo VPN riservato', 409)
     }
@@ -349,6 +408,24 @@ function replacementRouter({
     const id = uuid(req.params.id)
     await cutovers.rollback(id, req.auth.payload.sub)
     res.json(await getStatus(id))
+  }))
+
+  router.post('/:id/inventory', asyncRoute(async (req, res) => {
+    const id = uuid(req.params.id)
+    if (req.body?.lease) {
+      const {rowCount} = await db.query(`UPDATE webcam_replacement.inventory_updates
+        SET lease = NULL, next_attempt_at = clock_timestamp(),
+          synced_at = CASE WHEN $3 THEN clock_timestamp() ELSE NULL END
+        WHERE operation_id = $1::uuid AND lease = $2::uuid AND synced_at IS NULL`,
+      [id, uuid(req.body.lease), req.body.synced === true])
+      if (!rowCount) throw probeError('Il tentativo di aggiornamento inventario è scaduto.', 409)
+      return res.json(await getStatus(id))
+    }
+
+    const {rows: [update]} = await db.query(
+      'SELECT * FROM webcam_replacement.claim_inventory_update($1::uuid,$2::uuid)', [id, randomUUID()])
+    if (!update) throw probeError('Ricarica l’esito. L’inventario è già aggiornato, in uso o la sostituzione è stata ripristinata.', 409)
+    res.json(update)
   }))
 
   router.use((error, req, res, next) => {
@@ -443,7 +520,8 @@ function mountReplacementApi(app, dependencies, env = process.env) {
     db,
     authorize: operatorAuthorization({issuerBaseURL, audience}),
     activationEnabled: env.WEBCAM_REPLACEMENT_ACTIVATION_ENABLED === 'true',
-    probes, cutovers, monitoring, checkRoute,
+    probes, cutovers, monitoring, checkRoute, siteReviewRequired: true,
+    renderMaskedSnapshot: env.LEASH_TOKEN ? dependencies.renderMaskedSnapshot : null,
   }))
 }
 

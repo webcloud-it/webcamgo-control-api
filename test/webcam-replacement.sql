@@ -49,10 +49,13 @@ CREATE TABLE public.encoders_webcams (
   webcams_id uuid REFERENCES public.webcams2, encoder text, encoders_id uuid REFERENCES public.encoders
 );
 CREATE TABLE public.streamers_webcams (webcams_id uuid REFERENCES public.webcams2, streamer text);
+CREATE TABLE public.encoding_params (id uuid PRIMARY KEY, height integer, fps integer, bitrate integer);
 
 \ir ../sql/webcam-replacement.sql
 \ir ../sql/webcam-replacement-vpn-reservations.sql
 \ir ../sql/webcam-replacement-cutover.sql
+\ir ../sql/webcam-replacement-monitoring.sql
+\ir ../sql/webcam-replacement-inventory.sql
 
 -- A deliberately restricted role has only the same public catalog read.
 DO $$

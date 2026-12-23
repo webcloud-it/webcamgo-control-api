@@ -14,7 +14,7 @@ test('samples private media and disables serving it at cutover', async () => {
   const samples = []
   const requests = []
   const db = {query: async (sql, args) => {
-    if (sql.includes('ORDER BY o.created_at')) return {rows: candidates}
+    if (sql.includes('FROM webcam_replacement.test_instances t')) return {rows: candidates}
     if (sql.includes('record_monitor_sample')) {
       assert.equal(args[0], id)
       assert.equal(args[1], 1)
