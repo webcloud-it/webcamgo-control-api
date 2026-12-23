@@ -7,6 +7,7 @@ const {createReplacementDatabase} = require('./replacement-hasura')
 const {allowedAddresses, makeProbes, probeError} = require('./replacement-probes')
 const {createCutovers, encoderClients} = require('./replacement-cutover')
 const {makeLiveMedia} = require('./replacement-live-media')
+const {createReplacementMonitoring} = require('./replacement-monitoring')
 
 const idPattern = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const selectStatus = `SELECT s.*, r.device_name AS reserved_router, r.certificate AS reserved_certificate,
@@ -109,7 +110,7 @@ function probeRoutes(office, destination) {
 }
 
 function replacementRouter({
-  db, authorize, probes, cutovers, activationEnabled = false, checkRoute = () => {},
+  db, authorize, probes, cutovers, monitoring, activationEnabled = false, checkRoute = () => {},
 }) {
   const router = express.Router()
   const runProbe = limitWork(4)
@@ -190,7 +191,14 @@ function replacementRouter({
     }
     const {rows: [instance]} = await db.query(`${testCatalog} AND t.slug = $1`, [slug])
     if (!instance) throw probeError('Istanza di collaudo non trovata', 404)
-    res.json(instance)
+    res.json({...instance, monitor: monitoring ? await monitoring.status(instance) : null})
+  }))
+
+  router.get('/:id/private-media/:file', asyncRoute(async (req, res) => {
+    if (!monitoring) throw probeError('Monitoraggio privato non disponibile', 404)
+    const row = await getStatus(req.params.id)
+    const result = await monitoring.media(row, req.params.file)
+    res.type(result.type).send(result.data)
   }))
 
   router.post('/', asyncRoute(async (req, res) => {
@@ -398,16 +406,17 @@ function mountReplacementApi(app, dependencies, env = process.env) {
   const checkRoute = env.WEBCAM_REPLACEMENT_LAB_CIDRS && env.WEBCAM_REPLACEMENT_SITE_CIDRS
     ? probeRoutes(env.WEBCAM_REPLACEMENT_LAB_CIDRS, env.WEBCAM_REPLACEMENT_SITE_CIDRS)
     : undefined
-  let cutovers
+  let cutovers, monitoring
   if (env.WEBCAM_REPLACEMENT_ENCODERS && env.WEBCAM_REPLACEMENT_ENCODER_TOKEN) {
     try {
       const timeout = Number(env.WEBCAM_REPLACEMENT_LIVE_TIMEOUT_SECONDS || 180)
       if (!Number.isInteger(timeout) || timeout < 45 || timeout > 900) {
         throw new Error('Invalid replacement live timeout')
       }
+      const encoders = encoderClients(JSON.parse(env.WEBCAM_REPLACEMENT_ENCODERS), env.WEBCAM_REPLACEMENT_ENCODER_TOKEN)
       cutovers = createCutovers({
         db, timeoutMs: timeout * 1000,
-        encoders: encoderClients(JSON.parse(env.WEBCAM_REPLACEMENT_ENCODERS), env.WEBCAM_REPLACEMENT_ENCODER_TOKEN),
+        encoders,
         media: makeLiveMedia({
           streamBase: env.WEBCAM_REPLACEMENT_STREAM_BASE || 'https://live.webcamgo.com/',
           snapshotBase: env.WEBCAM_REPLACEMENT_SNAPSHOT_BASE || 'https://snapshot.webcamgo.com/',
@@ -421,6 +430,11 @@ function mountReplacementApi(app, dependencies, env = process.env) {
         }),
       })
       setInterval(cutovers.processPending, 5000).unref()
+      if (env.WEBCAM_REPLACEMENT_PRIVATE_MONITORING === 'true' && env.WEBCAM_REPLACEMENT_LAB_CIDRS && env.WEBCAM_REPLACEMENT_SITE_CIDRS) {
+        monitoring = createReplacementMonitoring({db, encoders, probes, checkRoute,
+          readTraffic: dependencies.readTraffic, routerPort: Number(env.WEBCAM_REPLACEMENT_ROUTER_PORT || 80)})
+        setInterval(() => void monitoring.reconcile().catch(() => console.warn('Private replacement monitoring unavailable')), 20000).unref()
+      }
     } catch {
       console.error('Replacement cutover configuration invalid. Activation is unavailable.')
     }
@@ -429,7 +443,7 @@ function mountReplacementApi(app, dependencies, env = process.env) {
     db,
     authorize: operatorAuthorization({issuerBaseURL, audience}),
     activationEnabled: env.WEBCAM_REPLACEMENT_ACTIVATION_ENABLED === 'true',
-    probes, cutovers, checkRoute,
+    probes, cutovers, monitoring, checkRoute,
   }))
 }
 

@@ -73,6 +73,7 @@ mountReplacementApi(app, {
   tcpPing,
   fetchCamera: fetchWithBasicOrDigest,
   renderMaskedSnapshot,
+  readTraffic: readMikrotikTrafficInterfaces,
 })
 app.use(requireApiKey)
 

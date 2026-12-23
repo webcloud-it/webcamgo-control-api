@@ -40,9 +40,22 @@ function encoderClients(addresses, token, fetchImpl = fetch) {
     }
     return result
   }
+  async function privateRequest(hostname, id, {method = 'GET', file, body} = {}) {
+    const base = urls.get(hostname)
+    if (!base || !/^[a-f0-9-]{36}$/.test(id) || (file && !/^(index\.m3u8|init\.mp4|segment-\d{10}\.m4s)$/.test(file))) {
+      throw new Error('Invalid private encoder request')
+    }
+    return fetchImpl(`${base}/v1/test-streams/${id}${file ? '/' + file : ''}`, {
+      method, redirect: 'error', signal: AbortSignal.timeout(8500),
+      headers: {Authorization: `Bearer ${token}`, ...(body ? {'Content-Type': 'application/json'} : {})},
+      body: body ? JSON.stringify(body) : undefined,
+    })
+  }
   return {
     status: (host, webcam) => request(host, webcam, 'status'),
     reload: (host, webcam, body) => request(host, webcam, 'reload', body),
+    privateRequest,
+    privateHost: assigned => assigned.find(host => urls.has(host)) || (urls.size === 1 ? urls.keys().next().value : null),
   }
 }
 

@@ -203,6 +203,15 @@ function makeProbes({
     return {vpn, mikrotik}
   }
 
+  async function network(connection, routerPassword, signal) {
+    validate(connection)
+    const [connectivity, router] = await Promise.all([
+      tcpPing(connection.host, connection.http_port, 4000).catch(() => false),
+      testRouter(connection, routerPassword, signal),
+    ])
+    return {connectivity, ...router}
+  }
+
   async function verify(connection, password, routerPassword, signal) {
     validate(connection)
     const [connectivity, identity, router] = await Promise.all([
@@ -227,7 +236,7 @@ function makeProbes({
     return video(connection, password, signal)
   }
 
-  return {validate, inspect, verify, preview}
+  return {validate, inspect, verify, preview, snapshot, network}
 }
 
 module.exports = {allowedAddresses, makeProbes, probeError, readRtspClip}
