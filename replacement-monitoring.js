@@ -88,8 +88,8 @@ function createReplacementMonitoring({db, encoders, probes, checkRoute = () => {
         } catch { state.ready = false }
         live.set(id, state)
         if (checks) {
-          state.sampledAt = time
           await record(id, revision, time, {...checks, stream: state.ready}, state.traffic)
+          state.sampledAt = time
         }
       }))
     } finally { running = false }
@@ -97,7 +97,7 @@ function createReplacementMonitoring({db, encoders, probes, checkRoute = () => {
 
   function record(id, revision, time, checks, traffic) {
     return db.query('SELECT webcam_replacement.record_monitor_sample($1::uuid,$2::integer,$3::timestamptz,$4::jsonb,$5::jsonb)',
-      [id, revision, new Date(time), checks, traffic])
+      [id, revision, new Date(time), checks, JSON.stringify(traffic)])
   }
 
   async function status(row) {

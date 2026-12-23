@@ -18,7 +18,7 @@ test('samples private media and disables serving it at cutover', async () => {
     if (sql.includes('record_monitor_sample')) {
       assert.equal(args[0], id)
       assert.equal(args[1], 1)
-      samples.unshift({sampled_at: args[2], checks: args[3], traffic: args[4]})
+      samples.unshift({sampled_at: args[2], checks: args[3], traffic: JSON.parse(args[4])})
       return {rows: []}
     }
     return {rows: samples}
