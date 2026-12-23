@@ -115,7 +115,7 @@ function probeRoutes(office, destination) {
 }
 
 function replacementRouter({
-  db, authorize, probes, cutovers, monitoring, sharedMonitoring, renderMaskedSnapshot, siteReviewRequired = false,
+  db, authorize, probes, cutovers, monitoring, sharedMonitoring, collectTraffic, renderMaskedSnapshot, siteReviewRequired = false,
   activationEnabled = false, checkRoute = () => {},
 }) {
   const router = express.Router()
@@ -213,6 +213,7 @@ function replacementRouter({
     const {rows: [instance]} = await db.query(`${testCatalog} AND t.slug = $1`, [slug])
     if (!instance) throw probeError('Istanza di collaudo non trovata', 404)
     res.json({...instance, monitor: monitoring ? await monitoring.status(instance) : null,
+      traffic_history_enabled: Boolean(sharedMonitoring && instance.vpn),
       operational_monitor: sharedMonitoring ? await sharedMonitoring.status(instance.id, instance.revision) : null})
   }))
 
@@ -221,6 +222,24 @@ function replacementRouter({
     const row = await getStatus(req.params.id)
     if (!row.revision) throw probeError('Istanza di collaudo non disponibile', 404)
     res.json(await sharedMonitoring.history(row.id, row.revision))
+  }))
+
+  router.get('/:id/traffic-history', asyncRoute(async (req, res) => {
+    if (!sharedMonitoring) throw probeError('Storico traffico non disponibile', 404)
+    const row = await getStatus(req.params.id)
+    res.json(await sharedMonitoring.trafficHistory(row.id))
+  }))
+
+  router.post('/:id/traffic-refresh', asyncRoute(async (req, res) => {
+    if (!sharedMonitoring || !collectTraffic) throw probeError('Rilevazione traffico non disponibile', 404)
+    const row = await getStatus(req.params.id)
+    editable(row, req.body?.revision)
+    const access = (await monitoring.trafficAccesses()).find(access => access.id === row.id)
+    if (!access) throw probeError('Verifica il tunnel VPN e l’accesso REST del MikroTik di collaudo', 409)
+    const results = await runProbe(() => collectTraffic([access]))
+    const success = results.filter(result => result.ok && result.log_id).length
+    if (!success) throw probeError('Nessun contatore salvato. Controlla l’accesso REST del MikroTik.', 422)
+    res.json({success, failed: results.length - success})
   }))
 
   router.put('/:id/monitor-settings', asyncRoute(async (req, res) => {
@@ -527,7 +546,8 @@ function mountReplacementApi(app, dependencies, env = process.env) {
       setInterval(cutovers.processPending, 5000).unref()
       if (env.WEBCAM_REPLACEMENT_PRIVATE_MONITORING === 'true') {
         monitoring = createReplacementMonitoring({db, encoders, probes, checkRoute,
-          readTraffic: dependencies.readTraffic, shared: useSharedMonitoring, routerPort: Number(env.WEBCAM_REPLACEMENT_ROUTER_PORT || 80)})
+          readTraffic: useSharedMonitoring ? null : dependencies.readTraffic,
+          shared: useSharedMonitoring, routerPort: Number(env.WEBCAM_REPLACEMENT_ROUTER_PORT || 80)})
         setInterval(() => void monitoring.reconcile().catch(() => console.warn('Private replacement monitoring unavailable')), 20000).unref()
       }
     } catch {
@@ -535,15 +555,16 @@ function mountReplacementApi(app, dependencies, env = process.env) {
     }
   }
   const sharedMonitoring = monitoring && useSharedMonitoring
-    ? createSharedMonitoring({db, monitoring, token: checkerToken}) : null
+    ? createSharedMonitoring({db, monitoring, token: checkerToken, routerPort: Number(env.WEBCAM_REPLACEMENT_ROUTER_PORT || 80)}) : null
   if (sharedMonitoring) app.use('/v1/internal/test-monitoring', sharedMonitoring.router)
   app.use('/v1/replacements', replacementRouter({
     db,
     authorize: operatorAuthorization({issuerBaseURL, audience}),
     activationEnabled: env.WEBCAM_REPLACEMENT_ACTIVATION_ENABLED === 'true',
-    probes, cutovers, monitoring, sharedMonitoring, checkRoute, siteReviewRequired: true,
+    probes, cutovers, monitoring, sharedMonitoring, collectTraffic: dependencies.collectTraffic, checkRoute, siteReviewRequired: true,
     renderMaskedSnapshot: env.LEASH_TOKEN ? dependencies.renderMaskedSnapshot : null,
   }))
+  return sharedMonitoring ? {trafficAccesses: monitoring.trafficAccesses} : undefined
 }
 
 module.exports = {replacementRouter, mountReplacementApi, operatorAuthorization, probeRoutes}

@@ -19,7 +19,7 @@ const stateQuery = `SELECT s.settings, s.armed_at,
     ) n), '{}') AS last_notified
   FROM (SELECT $1::uuid AS id) p LEFT JOIN webcam_replacement.monitor_settings s ON s.operation_id = p.id`
 
-function createSharedMonitoring({db, monitoring, token}) {
+function createSharedMonitoring({db, monitoring, token, routerPort}) {
   const router = express.Router()
   const secret = Buffer.from(token)
   const handle = work => (req, res, next) => Promise.resolve(work(req, res)).catch(next)
@@ -55,7 +55,7 @@ function createSharedMonitoring({db, monitoring, token}) {
         host: lab.host,
         http_port: lab.http_port,
         mikrotik_vpn_ip: lab.mikrotik_vpn_ip,
-        mikrotik_winbox_port: lab.mikrotik_winbox_port,
+        mikrotik_management_port: lab.vpn ? routerPort : undefined,
       },
       ...await status(id, revision),
     }))))
@@ -114,6 +114,22 @@ function createSharedMonitoring({db, monitoring, token}) {
     return rows
   }
 
+  async function trafficHistory(id) {
+    const {rows} = await db.query(`SELECT id, interface_name,
+      rx_bytes::text AS rx_bytes, tx_bytes::text AS tx_bytes, logged_at
+      FROM (
+        SELECT l.id, l.interface_name, l.rx_bytes, l.tx_bytes, l.logged_at
+        FROM public.mikrotik_traffic_logs l JOIN public.webcam_access a ON a.id = l.webcam_access_id
+        WHERE a.id = $1::uuid AND a.host = 'replacement-' || a.id::text || '.invalid'
+        UNION ALL
+        SELECT id, interface_name, rx_bytes, tx_bytes, logged_at
+        FROM webcam_replacement.traffic_archive WHERE operation_id = $1::uuid
+      ) AS traffic
+      WHERE logged_at >= now() - interval '366 days'
+      ORDER BY logged_at DESC, interface_name, id LIMIT 20000`, [id])
+    return rows
+  }
+
   async function save(id, revision, body) {
     const row = await active(id)
     if (row.revision !== revision) throw probeError('Revisione del collaudo cambiata', 409)
@@ -136,7 +152,7 @@ function createSharedMonitoring({db, monitoring, token}) {
     return status(id, revision)
   }
 
-  return {router, status, history, save}
+  return {router, status, history, save, trafficHistory}
 }
 
 module.exports = {createSharedMonitoring}

@@ -69,12 +69,13 @@ function requireApiKey(req, res, next) {
   next()
 }
 
-mountReplacementApi(app, {
+const replacementServices = mountReplacementApi(app, {
   connect: connectCameraOnvif,
   tcpPing,
   fetchCamera: fetchWithBasicOrDigest,
   renderMaskedSnapshot,
   readTraffic: readMikrotikTrafficInterfaces,
+  collectTraffic: collectMikrotikTraffic,
 })
 app.use(requireApiKey)
 
@@ -2335,8 +2336,8 @@ async function insertTrafficLog({access, limit, traffic}) {
   return result?.data?.insert_mikrotik_traffic_logs_one || null
 }
 
-async function collectMikrotikTraffic() {
-  const accesses = await loadMikrotikAccesses()
+async function collectMikrotikTraffic(accesses) {
+  accesses ??= await loadMikrotikAccesses()
   const accessIds = accesses.map(access => access.id)
   const limitsByAccessId = await loadTrafficLimitsByAccessIds(accessIds)
 
@@ -2378,7 +2379,7 @@ async function collectMikrotikTraffic() {
 
       const {traffic, errors} = await readMikrotikTrafficInterfaces({
         ip: access.mikrotik_vpn_ip,
-        port: Number(process.env.MIKROTIK_REST_PORT || 80),
+        port: access.mikrotik_rest_port ?? Number(process.env.MIKROTIK_REST_PORT || 80),
         user: access.mikrotik_user,
         pass: access.mikrotik_password,
         interfaces: interfaceConfigs,
@@ -2476,7 +2477,11 @@ app.all('/v1/mikrotik/traffic/read', async (req, res) => {
       })
     }
 
-    const results = await collectMikrotikTraffic()
+    const privateCollection = replacementServices?.trafficAccesses().then(collectMikrotikTraffic)
+      .then(items => {
+        if (items.some(item => !item.ok || (!item.skipped && !item.log_id))) console.warn('Private MikroTik traffic incomplete')
+      }).catch(() => console.warn('Private MikroTik traffic unavailable'))
+    const [results] = await Promise.all([collectMikrotikTraffic(), privateCollection])
 
     return res.json({
       ok: true,

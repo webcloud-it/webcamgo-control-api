@@ -43,6 +43,12 @@ CREATE TABLE public.webcams2 (
   webcam_details_id uuid REFERENCES public.webcam_details
 );
 CREATE TABLE public.webcam_status_logs (webcam_id uuid REFERENCES public.webcams2, status text);
+CREATE TABLE public.mikrotik_traffic_logs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  webcam_access_id uuid NOT NULL REFERENCES public.webcam_access(id) ON DELETE CASCADE,
+  interface_name text NOT NULL, rx_bytes bigint NOT NULL, tx_bytes bigint NOT NULL,
+  logged_at timestamptz NOT NULL
+);
 CREATE TABLE public.webcam_downtime_schedules (webcam_id uuid REFERENCES public.webcams2, name text);
 CREATE TABLE public.encoders (id uuid PRIMARY KEY, hostname text);
 CREATE TABLE public.encoders_webcams (
@@ -57,6 +63,7 @@ CREATE TABLE public.encoding_params (id uuid PRIMARY KEY, height integer, fps in
 \ir ../sql/webcam-replacement-monitoring.sql
 \ir ../sql/webcam-replacement-inventory.sql
 \ir ../sql/webcam-replacement-shared-monitoring.sql
+\ir ../sql/webcam-replacement-shared-traffic.sql
 
 -- A deliberately restricted role has only the same public catalog read.
 DO $$

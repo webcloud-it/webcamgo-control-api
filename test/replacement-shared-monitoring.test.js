@@ -30,7 +30,7 @@ test('ordinary checker transitions are private, opt-in and survive test instance
     },
   })
 
-  const original = (await pg.query("SELECT id FROM public.webcams2 WHERE slug = 'second'")).rows[0].id
+  const original = (await pg.query("SELECT id FROM public.webcams2 WHERE slug = 'fixture'")).rows[0].id
   const id = randomUUID()
   await pg.query("SELECT webcam_replacement.begin_or_resume($1,$2,'test-operator')", [original, id])
   const {rows: [current]} = await pg.query('SELECT revision FROM webcam_replacement.test_instances WHERE id = $1', [id])
@@ -81,6 +81,16 @@ test('ordinary checker transitions are private, opt-in and survive test instance
   assert.deepEqual(await (await post(`/${id}/notification-claim`, currentLog)).json(), {claimed: false})
   assert.equal((await post(`/${id}/notified`, currentLog)).status, 204)
   assert.equal((await shared.status(id, revision)).last_notified.stream, 'online')
+  await pg.query(`INSERT INTO public.webcam_access (id, host, "user", password)
+    VALUES ($1::uuid,'replacement-' || $1::uuid::text || '.invalid','replacement','fixture')`, [id])
+  await pg.query(`INSERT INTO public.mikrotik_traffic_logs (webcam_access_id, interface_name, rx_bytes, tx_bytes, logged_at)
+    VALUES ($1,'ether1',500,100,now())`, [id])
+  const traffic = await shared.trafficHistory(id)
+  assert.equal(traffic[0].rx_bytes, '500')
+  assert.deepEqual(await shared.trafficHistory(original), [])
+  await pg.query('DELETE FROM public.webcam_access WHERE id = $1', [id])
+  assert.equal((await pg.query('SELECT id FROM public.mikrotik_traffic_logs WHERE webcam_access_id = $1', [id])).rowCount, 0)
+  assert.deepEqual(await shared.trafficHistory(id), traffic)
   await pg.query('DELETE FROM webcam_replacement.test_instances WHERE id = $1', [id])
   assert.equal((await shared.history(id, revision)).length, 2)
   assert.equal((await pg.query('SELECT id FROM public.webcams2 WHERE id = $1', [id])).rowCount, 0)

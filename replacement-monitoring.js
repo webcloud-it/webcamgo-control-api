@@ -111,6 +111,19 @@ function createReplacementMonitoring({db, encoders, probes, checkRoute = () => {
     return rows.map(({id, slug, revision, lab}) => ({id, slug, revision, lab}))
   }
 
+  async function trafficAccesses() {
+    const {rows} = await db.query(sources)
+    return rows.filter(({lab, router_password}) => lab.vpn && lab.mikrotik_vpn_ip && lab.mikrotik_user && router_password)
+      .filter(({lab, phase}) => {
+        try { checkRoute(lab, phase || 'lab'); probes.validate(lab); return true }
+        catch { return false }
+      })
+      .map(({id, lab, router_password}) => ({
+        id, mikrotik_vpn_ip: lab.mikrotik_vpn_ip, mikrotik_user: lab.mikrotik_user,
+        mikrotik_password: router_password, mikrotik_rest_port: routerPort,
+      }))
+  }
+
   function record(id, revision, time, checks, traffic) {
     if (shared) return
     return db.query('SELECT webcam_replacement.record_monitor_sample($1::uuid,$2::integer,$3::timestamptz,$4::jsonb,$5::jsonb)',
@@ -169,7 +182,7 @@ function createReplacementMonitoring({db, encoders, probes, checkRoute = () => {
     return {type: file === 'index.m3u8' ? 'application/vnd.apple.mpegurl' : 'video/mp4', data}
   }
 
-  return {reconcile, candidates, status, siteReady, media, stop}
+  return {reconcile, candidates, trafficAccesses, status, siteReady, media, stop}
 }
 
 module.exports = {createReplacementMonitoring}
