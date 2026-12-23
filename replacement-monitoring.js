@@ -3,7 +3,7 @@
 const {createHash} = require('node:crypto')
 const {probeError} = require('./replacement-probes')
 
-const sources = `SELECT t.id, t.revision,
+const sources = `SELECT t.id, t.slug, t.revision,
     CASE p.phase WHEN 'site' THEN t.target ELSE t.lab END AS lab, p.phase,
     t.hardware->>'serial_number' AS serial,
     a.password, a.router_password, a.version, e.height, e.fps, e.bitrate,
@@ -27,7 +27,7 @@ const sources = `SELECT t.id, t.revision,
 
 const assets = /^(index\.m3u8|init\.mp4|segment-\d{10}\.m4s|snapshot\.jpg)$/
 
-function createReplacementMonitoring({db, encoders, probes, checkRoute = () => {}, readTraffic, routerPort, now = Date.now}) {
+function createReplacementMonitoring({db, encoders, probes, checkRoute = () => {}, readTraffic, routerPort, shared = false, now = Date.now}) {
   const live = new Map()
   let running = false
 
@@ -98,6 +98,7 @@ function createReplacementMonitoring({db, encoders, probes, checkRoute = () => {
         } catch { state.ready = false }
         live.set(id, state)
         if (checks) {
+          state.latest = {sampled_at: new Date(time), checks: {...checks, stream: state.ready}, traffic: state.traffic}
           await record(id, revision, time, {...checks, stream: state.ready}, state.traffic)
           state.sampledAt = time
         }
@@ -105,7 +106,13 @@ function createReplacementMonitoring({db, encoders, probes, checkRoute = () => {
     } finally { running = false }
   }
 
+  async function candidates() {
+    const {rows} = await db.query(sources)
+    return rows.map(({id, slug, revision, lab}) => ({id, slug, revision, lab}))
+  }
+
   function record(id, revision, time, checks, traffic) {
+    if (shared) return
     return db.query('SELECT webcam_replacement.record_monitor_sample($1::uuid,$2::integer,$3::timestamptz,$4::jsonb,$5::jsonb)',
       [id, revision, new Date(time), checks, JSON.stringify(traffic)])
   }
@@ -115,7 +122,7 @@ function createReplacementMonitoring({db, encoders, probes, checkRoute = () => {
     const {rows} = await db.query(`SELECT sampled_at, checks, traffic FROM webcam_replacement.monitor_samples
       WHERE instance_id = $1::uuid AND revision = $2::integer
         AND sampled_at >= now() - interval '24 hours' ORDER BY sampled_at DESC LIMIT 1500`, [row.id, row.revision])
-    const latest = rows[0] || null
+    const latest = state?.latest || rows[0] || null
     let interruptions = 0
     for (let index = 1; index < rows.length; index++) {
       if (rows[index].checks.stream && !rows[index - 1].checks.stream) interruptions++
@@ -141,7 +148,7 @@ function createReplacementMonitoring({db, encoders, probes, checkRoute = () => {
     if (site && !siteReady(row)) throw probeError('Live sul posto non ancora disponibile', 404)
     if (file === 'snapshot.jpg') {
       if (!state.image) throw probeError('Fotogramma di collaudo non ancora disponibile', 404)
-      return {type: 'image/jpeg', data: state.image}
+      return {type: 'image/jpeg', data: state.image, modified: new Date(state.imageAt)}
     }
     if (!state.ready) throw probeError('Encoder privato in attesa di un segmento', 404)
     const response = await encoders.privateRequest(state.host, row.id, {file})
@@ -162,7 +169,7 @@ function createReplacementMonitoring({db, encoders, probes, checkRoute = () => {
     return {type: file === 'index.m3u8' ? 'application/vnd.apple.mpegurl' : 'video/mp4', data}
   }
 
-  return {reconcile, status, siteReady, media, stop}
+  return {reconcile, candidates, status, siteReady, media, stop}
 }
 
 module.exports = {createReplacementMonitoring}

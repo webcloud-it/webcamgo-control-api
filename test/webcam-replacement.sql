@@ -56,6 +56,7 @@ CREATE TABLE public.encoding_params (id uuid PRIMARY KEY, height integer, fps in
 \ir ../sql/webcam-replacement-cutover.sql
 \ir ../sql/webcam-replacement-monitoring.sql
 \ir ../sql/webcam-replacement-inventory.sql
+\ir ../sql/webcam-replacement-shared-monitoring.sql
 
 -- A deliberately restricted role has only the same public catalog read.
 DO $$

@@ -8,6 +8,7 @@ const {allowedAddresses, makeProbes, probeError} = require('./replacement-probes
 const {createCutovers, encoderClients} = require('./replacement-cutover')
 const {makeLiveMedia} = require('./replacement-live-media')
 const {createReplacementMonitoring} = require('./replacement-monitoring')
+const {createSharedMonitoring} = require('./replacement-shared-monitoring')
 
 const idPattern = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const selectStatus = `SELECT s.*, original.slug AS original_slug, r.device_name AS reserved_router, r.certificate AS reserved_certificate,
@@ -114,7 +115,7 @@ function probeRoutes(office, destination) {
 }
 
 function replacementRouter({
-  db, authorize, probes, cutovers, monitoring, renderMaskedSnapshot, siteReviewRequired = false,
+  db, authorize, probes, cutovers, monitoring, sharedMonitoring, renderMaskedSnapshot, siteReviewRequired = false,
   activationEnabled = false, checkRoute = () => {},
 }) {
   const router = express.Router()
@@ -211,7 +212,22 @@ function replacementRouter({
     }
     const {rows: [instance]} = await db.query(`${testCatalog} AND t.slug = $1`, [slug])
     if (!instance) throw probeError('Istanza di collaudo non trovata', 404)
-    res.json({...instance, monitor: monitoring ? await monitoring.status(instance) : null})
+    res.json({...instance, monitor: monitoring ? await monitoring.status(instance) : null,
+      operational_monitor: sharedMonitoring ? await sharedMonitoring.status(instance.id, instance.revision) : null})
+  }))
+
+  router.get('/:id/status-history', asyncRoute(async (req, res) => {
+    if (!sharedMonitoring) throw probeError('Storico operativo non disponibile', 404)
+    const row = await getStatus(req.params.id)
+    if (!row.revision) throw probeError('Istanza di collaudo non disponibile', 404)
+    res.json(await sharedMonitoring.history(row.id, row.revision))
+  }))
+
+  router.put('/:id/monitor-settings', asyncRoute(async (req, res) => {
+    if (!sharedMonitoring) throw probeError('Monitoraggio operativo non disponibile', 404)
+    const row = await getStatus(req.params.id)
+    editable(row, req.body?.revision)
+    res.json(await sharedMonitoring.save(row.id, row.revision, req.body))
   }))
 
   router.get('/:id/private-media/:file', asyncRoute(async (req, res) => {
@@ -480,6 +496,8 @@ function mountReplacementApi(app, dependencies, env = process.env) {
     routerPort: Number(env.WEBCAM_REPLACEMENT_ROUTER_PORT || 80),
   })
   const db = createReplacementDatabase({endpoint, secret})
+  const checkerToken = env.WEBCAM_REPLACEMENT_MONITOR_TOKEN
+  const useSharedMonitoring = env.WEBCAM_REPLACEMENT_SHARED_MONITORING === 'true' && checkerToken?.length >= 32
   const checkRoute = env.WEBCAM_REPLACEMENT_LAB_CIDRS && env.WEBCAM_REPLACEMENT_SITE_CIDRS
     ? probeRoutes(env.WEBCAM_REPLACEMENT_LAB_CIDRS, env.WEBCAM_REPLACEMENT_SITE_CIDRS)
     : undefined
@@ -509,18 +527,21 @@ function mountReplacementApi(app, dependencies, env = process.env) {
       setInterval(cutovers.processPending, 5000).unref()
       if (env.WEBCAM_REPLACEMENT_PRIVATE_MONITORING === 'true') {
         monitoring = createReplacementMonitoring({db, encoders, probes, checkRoute,
-          readTraffic: dependencies.readTraffic, routerPort: Number(env.WEBCAM_REPLACEMENT_ROUTER_PORT || 80)})
+          readTraffic: dependencies.readTraffic, shared: useSharedMonitoring, routerPort: Number(env.WEBCAM_REPLACEMENT_ROUTER_PORT || 80)})
         setInterval(() => void monitoring.reconcile().catch(() => console.warn('Private replacement monitoring unavailable')), 20000).unref()
       }
     } catch {
       console.error('Replacement cutover configuration invalid. Activation is unavailable.')
     }
   }
+  const sharedMonitoring = monitoring && useSharedMonitoring
+    ? createSharedMonitoring({db, monitoring, token: checkerToken}) : null
+  if (sharedMonitoring) app.use('/v1/internal/test-monitoring', sharedMonitoring.router)
   app.use('/v1/replacements', replacementRouter({
     db,
     authorize: operatorAuthorization({issuerBaseURL, audience}),
     activationEnabled: env.WEBCAM_REPLACEMENT_ACTIVATION_ENABLED === 'true',
-    probes, cutovers, monitoring, checkRoute, siteReviewRequired: true,
+    probes, cutovers, monitoring, sharedMonitoring, checkRoute, siteReviewRequired: true,
     renderMaskedSnapshot: env.LEASH_TOKEN ? dependencies.renderMaskedSnapshot : null,
   }))
 }
