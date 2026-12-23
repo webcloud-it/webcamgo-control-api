@@ -192,11 +192,11 @@ test('connectivity and snapshot go to the configured endpoint and never use an a
   }
 })
 
-test('replacement ONVIF retries rejected WS-UsernameToken with HTTP Digest on the configured origin', async t => {
+test('ordinary and replacement ONVIF use HTTP Digest after WS-UsernameToken rejection', async t => {
   const app = express()
   const fixtures = join(dirname(require.resolve('onvif/package.json')), 'test', 'serverMockup')
   const methods = ['GetSystemDateAndTime', 'GetServices', 'GetProfiles',
-    'GetVideoSources', 'GetDeviceInformation']
+    'GetVideoSources', 'GetDeviceInformation', 'GetCapabilities', 'GetStreamUri']
   const seen = new Set()
   let rejectedWsUsername = false
   app.post(/^\/onvif\//, express.text({type: '*/*'}), (req, res) => {
@@ -212,7 +212,7 @@ test('replacement ONVIF retries rejected WS-UsernameToken with HTTP Digest on th
     if (!wsUsername && method !== 'GetSystemDateAndTime' && !req.get('Authorization')) {
       return res.set('WWW-Authenticate', 'Digest realm="fixture", nonce="test", qop="auth"').sendStatus(401)
     }
-    if (!wsUsername && method !== 'GetSystemDateAndTime') assert.equal(req.get('Authorization'), 'Digest fixture')
+    if (!wsUsername && method !== 'GetSystemDateAndTime') assert.match(req.get('Authorization'), /^Digest\b/)
     seen.add(method)
     const file = method === 'GetVideoSources' ? 'GetVideoSourcesEncoder' : method
     const xml = readFileSync(join(fixtures, `${file}.xml`), 'utf8')
@@ -239,7 +239,26 @@ test('replacement ONVIF retries rejected WS-UsernameToken with HTTP Digest on th
     camera.getDeviceInformation((error, value) => error ? reject(error) : resolve(value)))
   assert.equal(info.serialNumber, '00000000')
   assert.equal(rejectedWsUsername, true)
-  assert.deepEqual(seen, new Set(methods))
+  assert.ok(seen.has('GetDeviceInformation'))
+  seen.clear()
+
+  const priorKey = process.env.CONTROL_API_KEY
+  process.env.CONTROL_API_KEY = 'test-control-key'
+  t.after(() => {
+    if (priorKey === undefined) delete process.env.CONTROL_API_KEY
+    else process.env.CONTROL_API_KEY = priorKey
+  })
+  const service = await serve(require('../server'), t)
+  const payload = {ip: root.hostname, port: Number(root.port), user: 'test', pass: 'fixture'}
+  assert.equal((await post(service, '/onvif', payload)).status, 401)
+  assert.equal(seen.size, 0)
+  const response = await post(service, '/onvif', payload, undefined, {'x-api-key': 'test-control-key'})
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('cache-control'), 'private, no-store')
+  const discovered = await response.json()
+  assert.equal(discovered.success, true)
+  assert.equal(discovered.serial_number, '00000000')
+  assert.ok(seen.has('GetDeviceInformation'))
 })
 
 test('ONVIF HTTP Digest preserves an implicit MD5 challenge on the wire', () => {

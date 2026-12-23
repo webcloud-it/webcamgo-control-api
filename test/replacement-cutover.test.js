@@ -294,11 +294,15 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   assert.equal(update.router, 'wgo-m321')
   assert.equal((await request('POST', `${path}/inventory`, {})).status, 409)
   await request('POST', `${path}/inventory`, {lease: update.lease, synced: false})
-  const retried = await request('POST', `${path}/inventory`, {})
+  const resumedOutcome = await request('GET', path, undefined, 'fixture-office-operator')
+  assert.equal(resumedOutcome.data.inventory_state, 'pending')
+  const retried = await request('POST', `${path}/inventory`, {}, 'fixture-office-operator')
   assert.equal(retried.status, 200)
   assert.notEqual(retried.data.lease, update.lease)
   assert.equal((await request('POST', `${path}/inventory`, {lease: update.lease, synced: true})).status, 409)
-  assert.equal((await request('POST', `${path}/inventory`, {lease: retried.data.lease, synced: true})).data.inventory_state, 'synced')
+  assert.equal((await request('POST', `${path}/inventory`, {
+    lease: retried.data.lease, synced: true,
+  }, 'fixture-office-operator')).data.inventory_state, 'synced')
   const catalog = await request('GET', `/webcams?webcamId=${original.id}`)
   assert.equal(catalog.data[0].operation_id, null)
   assert.equal(catalog.data[0].last_operation_id, id)

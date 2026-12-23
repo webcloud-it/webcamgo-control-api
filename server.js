@@ -9,6 +9,7 @@ const sharp = require('sharp')
 const {mountReplacementApi} = require('./replacement-api')
 const {replacementOnvifConnector} = require('./replacement-onvif')
 const {buildDigestAuthHeader} = require('./camera-digest')
+const connectCameraOnvif = replacementOnvifConnector(fetchWithBasicOrDigest)
 
 const app = express()
 app.set('trust proxy', 1)
@@ -16,7 +17,7 @@ app.use(express.json({limit: '2mb'}))
 
 app.use((req, res, next) => {
   const start = Date.now()
-  const loggedPath = req.path.toLowerCase().startsWith('/v1/replacements') ? req.path : req.originalUrl
+  const loggedPath = /^\/(?:v1\/replacements|onvif)(?:\/|$)/i.test(req.path) ? req.path : req.originalUrl
   console.log(
     `[REQ] ${req.method} ${loggedPath} origin=${req.headers.origin || '-'} ct=${req.headers['content-type'] || '-'}`
   )
@@ -69,7 +70,7 @@ function requireApiKey(req, res, next) {
 }
 
 mountReplacementApi(app, {
-  connect: replacementOnvifConnector(fetchWithBasicOrDigest),
+  connect: connectCameraOnvif,
   tcpPing,
   fetchCamera: fetchWithBasicOrDigest,
   renderMaskedSnapshot,
@@ -419,8 +420,13 @@ app.get('/v1/health', (req, res) => {
   res.json({ok: true, service: 'webcamgo-control-api'})
 })
 
-app.get('/onvif', async (req, res) => {
-  const {ip, user, pass, port: port = 80} = req.query
+async function discoverOnvif(req, res) {
+  const fromBody = req.method === 'POST'
+  if (fromBody && !process.env.CONTROL_API_KEY?.trim()) {
+    return res.status(503).json({success: false, error: 'Accesso alla Control API non configurato'})
+  }
+  if (fromBody) res.set('Cache-Control', 'private, no-store')
+  const {ip, user, pass, port = 80} = (fromBody ? req.body : req.query) || {}
   if (!ip || !user || !pass) {
     return res.status(400).json({
       success: false,
@@ -428,9 +434,16 @@ app.get('/onvif', async (req, res) => {
       error_type: 'bad_request',
     })
   }
+  if (fromBody && (typeof ip !== 'string' || (net.isIP(ip) !== 4
+    && !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(ip))
+    || !Number.isInteger(Number(port)) || Number(port) < 1 || Number(port) > 65535
+    || typeof user !== 'string' || typeof pass !== 'string')) {
+    return res.status(400).json({success: false, error: 'Indirizzo, porta o credenziali ONVIF non validi'})
+  }
 
   try {
-    const cam = await connectOnvif({
+    const connect = fromBody ? connectCameraOnvif : connectOnvif
+    const cam = await connect({
       ip: String(ip),
       port: +port,
       user: String(user),
@@ -458,7 +471,7 @@ app.get('/onvif', async (req, res) => {
         hardware: info?.HardwareId ?? info?.hardwareId ?? null,
       })
     } catch (e) {
-      out.errors.device_info = e?.message || String(e)
+      out.errors.device_info = fromBody ? 'GetDeviceInformation non disponibile' : e?.message || String(e)
     }
 
     // Capabilities / ONVIF version / PTZ supported
@@ -477,14 +490,16 @@ app.get('/onvif', async (req, res) => {
       const versionFromNamespace = caps?.media?.Namespace?.match(/ver=(\d+\.\d+)/)?.[1]
       out.onvif_version = versionFromSupported || versionFromNamespace || null
     } catch (e) {
-      out.errors.onvif_version = 'getCapabilities: ' + (e?.message || String(e))
+      out.errors.onvif_version = fromBody ? 'GetCapabilities non disponibile' : 'getCapabilities: ' + (e?.message || String(e))
     }
 
     // PTZ controls + zoom
+    let profileToken
     try {
       const profiles = await new Promise((resolve, reject) =>
         cam.getProfiles((err, result) => (err ? reject(err) : resolve(result)))
       )
+      profileToken = profiles?.[0]?.$?.token
 
       const ptzConfigs = (profiles || []).map(p => ({
         zoomPresent: !!p?.PTZConfiguration?.ZoomLimits,
@@ -494,7 +509,7 @@ app.get('/onvif', async (req, res) => {
       out.ptz_zoom = ptzConfigs.some(p => p.zoomPresent)
       out.ptz_controls = ptzConfigs.some(p => p.panTiltPresent)
     } catch (e) {
-      out.errors.ptz_profile = 'getProfiles: ' + (e?.message || String(e))
+      out.errors.ptz_profile = fromBody ? 'GetProfiles non disponibile' : 'getProfiles: ' + (e?.message || String(e))
       out.ptz_controls = false
       out.ptz_zoom = false
     }
@@ -503,21 +518,29 @@ app.get('/onvif', async (req, res) => {
     try {
       out.services = cam.services ? Object.keys(cam.services) : []
     } catch (e) {
-      out.errors.services = e?.message || String(e)
+      out.errors.services = fromBody ? 'Lista servizi non disponibile' : e?.message || String(e)
     }
 
     // RTSP URI (best effort)
     try {
       const r = await new Promise((ok, ko) =>
-        cam.getStreamUri({protocol: 'RTSP', profileToken: '000'}, (e, r) => (e ? ko(e) : ok(r)))
+        cam.getStreamUri({protocol: 'RTSP', profileToken: (fromBody && profileToken) || '000'},
+          (e, r) => (e ? ko(e) : ok(r)))
       )
-      out.rtsp_uri = r?.uri || null
+      if (fromBody && r?.uri) {
+        const uri = new URL(r.uri)
+        uri.username = ''
+        uri.password = ''
+        out.rtsp_uri = uri.toString()
+      } else {
+        out.rtsp_uri = r?.uri || null
+      }
     } catch (e) {
-      out.errors.rtsp_uri = e?.message || String(e)
+      out.errors.rtsp_uri = fromBody ? 'GetStreamUri non disponibile' : e?.message || String(e)
     }
 
     // System time (best effort)
-    try {
+    if (!fromBody) try {
       const xml = await new Promise((ok, ko) =>
         cam.getSystemDateAndTime((e, _d, raw) => (e ? ko(e) : ok(raw)))
       )
@@ -531,17 +554,24 @@ app.get('/onvif', async (req, res) => {
     let error_type = 'unknown'
     if (err?.name === 'AbortError') error_type = 'timeout'
     else if (String(err?.message || '').includes('ENOTFOUND')) error_type = 'dns'
-    else if (String(err?.message || '').includes('401')) error_type = 'unauthorized'
+    else if (err?.code === 'ONVIF_NOT_AUTHORIZED' || String(err?.message || '').includes('401')) error_type = 'unauthorized'
     else if (String(err?.message || '').includes('ECONNREFUSED')) error_type = 'unreachable'
     else if (String(err?.message || '').includes('ETIMEDOUT')) error_type = 'timeout'
 
     return res.json({
       success: false,
-      error: err?.message || String(err),
+      error: fromBody
+        ? error_type === 'unauthorized'
+          ? 'Accesso ONVIF rifiutato. Verifica utenza, ruolo ONVIF e orologio della webcam.'
+          : 'Rilevamento ONVIF non riuscito. Verifica indirizzo, porta e raggiungibilità dalla Control API.'
+        : err?.message || String(err),
       error_type,
     })
   }
-})
+}
+
+app.get('/onvif', discoverOnvif)
+app.post('/onvif', discoverOnvif)
 
 app.post('/v1/webcams/:id/reboot', async (req, res) => {
   try {
@@ -2585,15 +2615,19 @@ process.on('SIGINT', () => {
   console.log('[PROC] SIGINT received - shutting down')
 })
 
-process.on('uncaughtException', err => {
-  console.log('[PROC] uncaughtException', err)
-})
+if (require.main === module) {
+  process.on('uncaughtException', err => {
+    console.log('[PROC] uncaughtException', err)
+  })
 
-process.on('unhandledRejection', err => {
-  console.log('[PROC] unhandledRejection', err)
-})
+  process.on('unhandledRejection', err => {
+    console.log('[PROC] unhandledRejection', err)
+  })
 
-const port = process.env.PORT || 3000
-app.listen(port, () => {
-  console.log('webcamgo-control-api listening on', port)
-})
+  const port = process.env.PORT || 3000
+  app.listen(port, () => {
+    console.log('webcamgo-control-api listening on', port)
+  })
+}
+
+module.exports = app
