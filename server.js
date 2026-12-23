@@ -2,13 +2,13 @@
 
 const express = require('express')
 const cors = require('cors')
-const crypto = require('crypto')
 const {Cam} = require('onvif')
 const {fetch} = require('undici')
 const net = require('net')
 const sharp = require('sharp')
 const {mountReplacementApi} = require('./replacement-api')
 const {replacementOnvifConnector} = require('./replacement-onvif')
+const {buildDigestAuthHeader} = require('./camera-digest')
 
 const app = express()
 app.set('trust proxy', 1)
@@ -117,48 +117,6 @@ function parseDigestChallenge(header) {
   return params
 }
 
-function md5(s) {
-  return crypto.createHash('md5').update(s).digest('hex')
-}
-
-function buildDigestAuthHeader({method, url, user, pass, challenge, nc = '00000001'}) {
-  const u = new URL(url)
-  const uri = u.pathname + (u.search || '')
-  const realm = challenge.realm || ''
-  const nonce = challenge.nonce || ''
-  const qopRaw = challenge.qop || ''
-  const qop = /\bauth\b/i.test(qopRaw) ? 'auth' : qopRaw.split(',')[0] || null
-  const algorithm = (challenge.algorithm || 'MD5').toUpperCase()
-  const opaque = challenge.opaque
-
-  if (algorithm !== 'MD5') {
-    // per ora supportiamo MD5 (quasi tutte le cam fanno così)
-    // se capiterà MD5-sess, si estende.
-  }
-
-  const ha1 = md5(`${user}:${realm}:${pass}`)
-  const ha2 = md5(`${method.toUpperCase()}:${uri}`)
-
-  let response
-  let extra = ''
-  const cnonce = crypto.randomBytes(8).toString('hex')
-
-  if (qop) {
-    response = md5(`${ha1}:${nonce}:${nc}:${cnonce}:${qop}:${ha2}`)
-    extra = `, qop=${qop}, nc=${nc}, cnonce="${cnonce}"`
-  } else {
-    response = md5(`${ha1}:${nonce}:${ha2}`)
-  }
-
-  const opaquePart = opaque ? `, opaque="${opaque}"` : ''
-  return (
-    `Digest username="${user}", realm="${realm}", nonce="${nonce}", uri="${uri}", ` +
-    `response="${response}", algorithm=${algorithm}` +
-    extra +
-    opaquePart
-  )
-}
-
 async function fetchWithBasicOrDigest(
   url,
   {method = 'GET', user, pass, headers = {}, body, timeoutMs = 8000, redirect, requestSignal,
@@ -197,7 +155,9 @@ async function fetchWithBasicOrDigest(
         return r
       }
       await r.body?.cancel()
-      const auth = buildDigestAuthHeader({method, url, user, pass, challenge})
+      const auth = buildDigestAuthHeader({
+        method, url, user, pass, challenge, includeDefaultAlgorithm: !digestOnly,
+      })
       r = await fetch(url, {
         method,
         signal,

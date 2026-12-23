@@ -10,6 +10,7 @@ const {test} = require('node:test')
 const express = require('express')
 const {Cam} = require('onvif')
 const {replacementOnvifConnector} = require('../replacement-onvif')
+const {buildDigestAuthHeader} = require('../camera-digest')
 const {Pool} = require('pg')
 const sharp = require('sharp')
 const {replacementRouter, operatorAuthorization} = require('../replacement-api')
@@ -219,6 +220,20 @@ test('replacement ONVIF retries rejected WS-UsernameToken with HTTP Digest on th
   assert.equal(info.serialNumber, '00000000')
   assert.equal(rejectedWsUsername, true)
   assert.deepEqual(seen, new Set(methods))
+})
+
+test('ONVIF HTTP Digest preserves an implicit MD5 challenge on the wire', () => {
+  const options = {
+    method: 'POST', url: 'http://127.0.0.1/onvif/Media',
+    user: 'fixture', pass: 'local-only', challenge: {realm: 'fixture', nonce: 'test', qop: 'auth'},
+  }
+  const onvif = buildDigestAuthHeader({...options, includeDefaultAlgorithm: false})
+  assert.match(onvif, /^Digest .*uri="\/onvif\/Media"/)
+  assert.match(onvif, /response="[\da-f]{32}", qop=auth, nc=00000001/)
+  assert.doesNotMatch(onvif, /algorithm=/)
+  const explicit = {...options, challenge: {...options.challenge, algorithm: 'MD5'}}
+  assert.match(buildDigestAuthHeader({...explicit, includeDefaultAlgorithm: false}), /algorithm=MD5/)
+  assert.match(buildDigestAuthHeader(options), /algorithm=MD5/)
 })
 
 test('creates and resumes a private instance against the disposable PostgreSQL schema', {
