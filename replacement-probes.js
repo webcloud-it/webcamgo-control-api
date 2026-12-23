@@ -148,12 +148,19 @@ function makeProbes({
     const device = services.status === 'fulfilled' && services.value?.find?.(
       service => String(service.namespace || '').includes('/device/')
     )
+    const encoder = best.videoEncoderConfiguration
+    const number = value => Number(value) > 0 && Number.isFinite(Number(value)) ? Number(value) : null
     return {
       serial_number: info.serialNumber.trim(),
       model_number: info.model.trim(),
       manufacturer: info.manufacturer?.trim() || null,
       firmware_version: info.firmwareVersion?.trim() || null,
       onvif_version: device?.version?.major != null ? `${device.version.major}.${device.version.minor}` : null,
+      video_profile: encoder ? {
+        codec: typeof encoder.encoding === 'string' ? encoder.encoding.slice(0, 20) : null,
+        width: number(encoder.resolution?.width), height: number(encoder.resolution?.height),
+        fps: number(encoder.rateControl?.frameRateLimit), bitrate: number(encoder.rateControl?.bitrateLimit),
+      } : null,
       rtsp_path: stream.status === 'fulfilled' && stream.value?.uri
         ? addressPath(stream.value.uri, ['rtsp:']) : null,
       snapshot_path: snapshot.status === 'fulfilled' && (snapshot.value?.uri || snapshot.value?.Uri)

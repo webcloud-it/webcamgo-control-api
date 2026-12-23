@@ -39,6 +39,7 @@ function createReplacementMonitoring({db, encoders, probes, checkRoute = () => {
       if (state.host) await stop(row.id)
       return {snapshot: false, onvif: false, ...await probes.network(lab, routerPassword, signal)}
     }
+    state.onvif = {firmware: identity.firmware_version, version: identity.onvif_version, video: identity.video_profile}
     const [image, network, traffic] = await Promise.all([
       probes.snapshot(lab, password, identity.snapshot_path, signal).catch(() => null),
       probes.network(lab, routerPassword, signal),
@@ -112,7 +113,7 @@ function createReplacementMonitoring({db, encoders, probes, checkRoute = () => {
     }
     return {
       ready: row.state === 'preparing' && Boolean(state?.ready), snapshot_at: state?.imageAt ? new Date(state.imageAt) : null,
-      encoding: state?.encoding || null, latest, samples: rows.length, interruptions,
+      encoding: state?.encoding || null, onvif: state?.onvif || null, latest, samples: rows.length, interruptions,
       stream_uptime: rows.length ? rows.filter(sample => sample.checks.stream).length / rows.length : null,
       snapshot_uptime: rows.length ? rows.filter(sample => sample.checks.snapshot).length / rows.length : null,
     }
