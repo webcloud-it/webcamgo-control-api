@@ -23,7 +23,7 @@ test('samples private media and disables serving it at cutover', async () => {
     }
     return {rows: samples}
   }}
-  const monitoring = createReplacementMonitoring({db, checkRoute: () => {}, now: () => now,
+  const monitoring = createReplacementMonitoring({db, now: () => now,
     encoders: {privateHost: names => names[0], privateRequest: async (host, instance, {method, file, body}) => {
       assert.equal(host, 'encoder')
       assert.equal(instance, id)

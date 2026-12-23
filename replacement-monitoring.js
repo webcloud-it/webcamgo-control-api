@@ -19,7 +19,7 @@ const sources = `SELECT t.id, t.revision, t.lab, t.hardware->>'serial_number' AS
 
 const assets = /^(index\.m3u8|init\.mp4|segment-\d{10}\.m4s|snapshot\.jpg)$/
 
-function createReplacementMonitoring({db, encoders, probes, checkRoute, readTraffic, routerPort, now = Date.now}) {
+function createReplacementMonitoring({db, encoders, probes, checkRoute = () => {}, readTraffic, routerPort, now = Date.now}) {
   const live = new Map()
   let running = false
 
