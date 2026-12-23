@@ -236,6 +236,34 @@ test('ONVIF HTTP Digest preserves an implicit MD5 challenge on the wire', () => 
   assert.match(buildDigestAuthHeader(options), /algorithm=MD5/)
 })
 
+test('VPN ICMP reachability and MikroTik REST authentication are independent', async () => {
+  const connection = {host: '172.29.0.47', http_port: 80, rtsp_port: 554, user: 'fixture',
+    vpn: true, mikrotik_vpn_ip: '10.29.29.146', mikrotik_user: 'fixture'}
+  for (const [vpnReachable, restStatus] of [[true, 401], [false, 200]]) {
+    const probes = makeProbes({
+      authorized: allowedAddresses('172.29.0.0/16,10.29.29.0/24'),
+      vpnAddresses: allowedAddresses('10.29.29.0/24'),
+      tcpPing: async host => {
+        assert.equal(host, connection.host)
+        return true
+      },
+      vpnPing: async address => {
+        assert.equal(address, connection.mikrotik_vpn_ip)
+        return vpnReachable
+      },
+      connect: async () => { throw new Error('camera outside the fixture') },
+      fetchCamera: async (url, options) => {
+        assert.equal(url.href, 'http://10.29.29.146/rest/system/identity')
+        assert.equal(options.redirect, 'error')
+        return Response.json({name: 'wgo-fixture'}, {status: restStatus})
+      },
+    })
+    const {checks} = await probes.verify(connection, 'fixture-camera', 'fixture-router')
+    assert.equal(checks.vpn, vpnReachable)
+    assert.equal(checks.mikrotik, restStatus === 200)
+  }
+})
+
 test('creates and resumes a private instance against the disposable PostgreSQL schema', {
   skip: !process.env.WEBCAM_TEST_DATABASE_URL,
 }, async t => {

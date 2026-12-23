@@ -1,6 +1,6 @@
 'use strict'
 
-const {spawn} = require('node:child_process')
+const {execFile, spawn} = require('node:child_process')
 const {BlockList, isIP} = require('node:net')
 const sharp = require('sharp')
 
@@ -102,7 +102,19 @@ function readRtspClip(executable, url, signal) {
   })
 }
 
-function makeProbes({connect, tcpPing, fetchCamera, ffmpeg = 'ffmpeg', authorized, vpnAddresses, routerPort = 80}) {
+function pingVpn(address, signal) {
+  const args = process.platform === 'win32'
+    ? ['-n', '1', '-w', '3000', address]
+    : ['-n', '-c', '1', '-W', '3', address]
+  return new Promise(resolve => {
+    execFile('ping', args, {timeout: 4000, signal, windowsHide: true}, error => resolve(!error))
+  })
+}
+
+function makeProbes({
+  connect, tcpPing, fetchCamera, ffmpeg = 'ffmpeg', authorized, vpnAddresses, routerPort = 80,
+  vpnPing = pingVpn,
+}) {
   function validate(connection) {
     if (!connection || !authorized(connection.host)
       || !Number.isInteger(connection.http_port) || connection.http_port < 1 || connection.http_port > 65535
@@ -163,24 +175,32 @@ function makeProbes({connect, tcpPing, fetchCamera, ffmpeg = 'ffmpeg', authorize
     ), signal)
   }
 
-  async function testRouter(connection, routerPassword, signal) {
-    if (!connection.vpn) return {}
+  async function testRouterRest(connection, routerPassword, signal) {
+    if (!routerPassword) return false
     const address = connection.mikrotik_vpn_ip
-    const vpn = await tcpPing(address, routerPort, 4000).catch(() => false)
-    if (!vpn || !routerPassword) return {vpn, mikrotik: false}
     try {
       const response = await fetchCamera(cameraUrl('http', address, routerPort, '/rest/system/identity'), {
-        user: connection.mikrotik_user, pass: routerPassword, redirect: 'error', requestSignal: signal,
+        user: connection.mikrotik_user, pass: routerPassword, redirect: 'error', timeoutMs: 5000,
+        requestSignal: signal,
       })
       if (!response.ok) {
         await response.body?.cancel()
-        return {vpn, mikrotik: false}
+        return false
       }
       const identity = await response.json()
-      return {vpn, mikrotik: typeof identity?.name === 'string' && !!identity.name.trim()}
+      return typeof identity?.name === 'string' && !!identity.name.trim()
     } catch {
-      return {vpn, mikrotik: false}
+      return false
     }
+  }
+
+  async function testRouter(connection, routerPassword, signal) {
+    if (!connection.vpn) return {}
+    const [vpn, mikrotik] = await Promise.all([
+      vpnPing(connection.mikrotik_vpn_ip, signal).catch(() => false),
+      testRouterRest(connection, routerPassword, signal),
+    ])
+    return {vpn, mikrotik}
   }
 
   async function verify(connection, password, routerPassword, signal) {

@@ -49,6 +49,9 @@ di default e richiede la conferma esplicita dell'installazione in sito.
 | `WEBCAM_REPLACEMENT_PROBE_CIDRS` | CIDR IPv4 degli apparati raggiungibili dal backend |
 | `WEBCAM_REPLACEMENT_LAB_CIDRS`, `WEBCAM_REPLACEMENT_SITE_CIDRS` | Separazione aggiuntiva quando esistono reti di ufficio e sito distinte |
 | `WEBCAM_REPLACEMENT_VPN_CIDRS`, `WEBCAM_REPLACEMENT_ROUTER_PORT` | Rete VPN e porta REST MikroTik |
+
+Il controllo VPN usa ICMP verso l’IP VPN del MikroTik. Il controllo REST autentica
+separatamente la lettura di `/rest/system/identity` sullo stesso indirizzo.
 | `WEBCAM_REPLACEMENT_FFMPEG` | Binario per decodificare l'RTSP, predefinito `ffmpeg` |
 | `WEBCAM_REPLACEMENT_ENCODERS`, `WEBCAM_REPLACEMENT_ENCODER_TOKEN` | Origin interni e token di ricarica Westlake |
 | `WEBCAM_REPLACEMENT_ACTIVATION_ENABLED` | Abilitazione esplicita dopo il preflight |
