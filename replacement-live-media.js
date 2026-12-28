@@ -168,14 +168,21 @@ function makeLiveMedia({streamBase, snapshotBase, ffmpeg = 'ffmpeg', fetchImpl =
       return 'private_disabled'
     }
     const url = new URL(`${encodeURIComponent(slug)}.jpg`, snapshots)
-    const response = await get(url, true)
+    const failure = code => Object.assign(new Error(code), {snapshotCode: code})
+    const response = await get(url, true).catch(() => { throw failure('snapshot_unavailable') })
+    if (!response.ok) {
+      await response.body?.cancel()
+      throw failure('snapshot_unavailable')
+    }
     const modified = Date.parse(response.headers.get('last-modified') || '')
     if (!Number.isFinite(modified) || modified <= new Date(since).getTime()) {
       await response.body?.cancel()
-      throw new Error('Public snapshot has no post-cutover timestamp')
+      throw failure(Number.isFinite(modified) ? 'snapshot_not_fresh' : 'snapshot_no_timestamp')
     }
-    const data = await mediaBytes(response, 8 * 1024 * 1024)
-    await sharp(data, {limitInputPixels: 16_000_000}).stats()
+    try {
+      const data = await mediaBytes(response, 8 * 1024 * 1024)
+      await sharp(data, {limitInputPixels: 16_000_000}).stats()
+    } catch { throw failure('snapshot_invalid') }
     return 'public'
   }
 

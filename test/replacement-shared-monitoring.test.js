@@ -37,7 +37,7 @@ test('ordinary checker transitions are private, opt-in and survive test instance
   const revision = current.revision
   const token = 'isolated-test-checker-service-token'
   const shared = createSharedMonitoring({
-    db, token,
+    db, token, routerPort: 80,
     monitoring: {
       async candidates() {
         return [{id, slug: 'fixture-test', revision, lab: {host: '192.0.2.2', password: 'withheld'}}]
@@ -56,6 +56,17 @@ test('ordinary checker transitions are private, opt-in and survive test instance
   const auth = {Authorization: `Bearer ${token}`}
   const post = (path, body) => fetch(endpoint + path, {method: 'POST',
     headers: {...auth, 'Content-Type': 'application/json'}, body: JSON.stringify(body)})
+  const routes = endpoint + '/router-ports'
+  assert.equal((await fetch(routes)).status, 401)
+  const ports = async () => (await fetch(routes,{headers:auth})).json()
+  assert.deepEqual(await ports(), [])
+  await pg.query(`UPDATE webcam_replacement.operations SET state='awaiting_live_checks',
+    applied_revision=sha256(convert_to(webcam_replacement.configuration(webcam_id)::text,'UTF8')) WHERE id=$1`, [id])
+  assert.deepEqual(await ports(), [{webcam_id:original,target:'198.51.100.11',port:80}])
+  await pg.query("UPDATE webcam_replacement.operations SET state='completed' WHERE id=$1",[id])
+  assert.equal((await ports()).length,1)
+  await pg.query("UPDATE webcam_replacement.operations SET state='preparing',applied_revision=NULL WHERE id=$1",[id])
+  assert.deepEqual(await ports(), [])
   const privateSnapshot = `/${id}/media/snapshot.jpg`
   assert.equal((await fetch(endpoint + privateSnapshot)).status, 401)
   assert.equal((await fetch(endpoint + privateSnapshot, {method: 'HEAD', headers: auth})).headers.get('last-modified'),

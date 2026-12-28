@@ -71,6 +71,20 @@ function createSharedMonitoring({db, monitoring, token, routerPort}) {
     }))))
   }))
 
+  // Only return a management port for the precise configuration that passed
+  // site checks. Older cameras, new assignments and rollbacks keep Winbox.
+  router.get('/router-ports', handle(async (_, res) => {
+    const {rows} = await db.query(`SELECT DISTINCT o.webcam_id, a.mikrotik_vpn_ip AS target
+      FROM webcam_replacement.operations o
+      JOIN public.webcams2 w ON w.id = o.webcam_id
+      JOIN public.webcam_details d ON d.id = w.webcam_details_id
+      JOIN public.webcam_access a ON a.id = d.webcam_access_id
+      WHERE o.state IN ('awaiting_live_checks','completed') AND d.in_use IS TRUE
+        AND a.vpn IS TRUE AND a.mikrotik_vpn_ip IS NOT NULL
+        AND o.applied_revision = sha256(convert_to(webcam_replacement.configuration(w.id)::text,'UTF8'))`)
+    res.json(rows.map(row => ({...row, port: routerPort})))
+  }))
+
   router.get('/:id/media/:file', handle(async (req, res) => {
     const row = await active(req.params.id)
     const result = await monitoring.media(row, req.params.file)

@@ -66,7 +66,13 @@ reale, da autorizzare separatamente dall'installazione dei componenti.
    si possono impostare esplicitamente con
    `WEBCAM_REPLACEMENT_STREAM_BASE` e `WEBCAM_REPLACEMENT_SNAPSHOT_BASE`.
    Il timeout di verifica è `WEBCAM_REPLACEMENT_LIVE_TIMEOUT_SECONDS`,
-   180 secondi di default. Mantenere
+   180 secondi di default. Se il flusso HLS avanza ed è decodificabile mentre
+   manca lo snapshot pubblico, il termine si estende fino a
+   `WEBCAM_REPLACEMENT_SNAPSHOT_TIMEOUT_SECONDS` secondi dall'inizio della fase
+   (420 di default, da 45 a 1800, mai meno del termine già accordato).
+   Verificare che il periodo reale di Eastwind più il tempo di acquisizione
+   e pubblicazione rientrino in questa finestra. Un JPEG privato non prova
+   che sia aggiornato anche quello pubblico. Mantenere
    `WEBCAM_REPLACEMENT_ACTIVATION_ENABLED=false` durante i primi riscontri.
 4. Aggiornare Facile con l'origin della Control API.
    Verificare le tre nuove installazioni e la quarta procedura. Accertare
@@ -88,6 +94,23 @@ reale, da autorizzare separatamente dall'installazione dei componenti.
    trasferito. Se si cambia apparato dopo averlo configurato, occorre
    riconciliare il profilo e l'inventario prima di avviare un'altra pratica.
 
+## Aggiornamento di installazioni con monitoraggio condiviso
+
+1. A procedure ferme o in preparazione applicare una volta
+   `sql/webcam-replacement-reopen.sql` dopo le migrazioni precedenti. Tenere
+   la tabella e la funzione nello schema privato senza tracciarle in Hasura.
+2. Aggiornare la Control API, poi lo status checker e Facile. Il checker
+   utilizza il token del monitoraggio condiviso e la porta REST indicata
+   dalla Control API solo per la configurazione sostituita ancora identica.
+   La porta Winbox e il comportamento delle altre installazioni restano invariati.
+3. Prima della conferma verificare il JPEG pubblico, la data di modifica e il
+   controllo sulla porta attesa. Il pulsante di riapertura richiede un operatore
+   e rimette in preparazione la stessa pratica. Richiede nuovi controlli sul
+   posto e una nuova conferma. Un conflitto di configurazione blocca il riuso.
+4. Per tornare alle versioni precedenti attendere che le verifiche attive
+   terminino, ripristinare Facile e checker, poi la Control API. Mantenere
+   lo storico privato. Le versioni precedenti possono ignorare la migrazione.
+
 ## Ripristino
 
 - Il timeout o il comando **Ripristina configurazione precedente** attiva
@@ -101,3 +124,16 @@ reale, da autorizzare separatamente dall'installazione dei componenti.
   Facile, Control API ed encoder secondo la finestra autorizzata.
   Conservare migrazioni e registro per rendere possibile il ripristino di
   eventuali operazioni già iniziate.
+
+## Pubblicazione anticipata del JPEG
+
+- Aggiornare anche Eastwind Downloader. Verificare che il suo endpoint HTTPS
+  termini in `/v1/graphql` e che la connessione Hasura esistente consenta
+  la lettura delle pratiche tramite `/v1/query`. Il controllo avviene ogni
+  15 secondi, con al massimo tre tentativi per fase a distanza di un minuto.
+  Con `EASTWIND_REPLACEMENT_SNAPSHOTS=false` rimane il solo cron ordinario.
+- La Control API usa 180 secondi per il live. Quando il live è verificato,
+  il termine complessivo per un JPEG pubblico è di 420 secondi dalla commutazione
+  (`WEBCAM_REPLACEMENT_SNAPSHOT_TIMEOUT_SECONDS`), mai inferiore al termine live.
+  Ricaricare le schede di Facile aperte prima del rilascio. Il ripristino
+  manuale richiede la data di avvio del tentativo per evitare azioni obsolete.

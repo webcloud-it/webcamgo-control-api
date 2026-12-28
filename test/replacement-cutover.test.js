@@ -105,7 +105,7 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
     renderPrivateSnapshot: async () => jpeg})
   const cutovers = createCutovers({
     db: hasura, media, encoders: encoderClients({'fixture-encoder': encoderOrigin}, secret),
-    timeoutMs: 60000, now: () => time,
+    timeoutMs: 180000, now: () => time,
   })
   const app = express()
   app.use(express.json())
@@ -288,6 +288,15 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   await cutovers.advance(id)
   assert.equal((await request('GET', path)).data.cutover.detail, 'snapshot_not_fresh')
   assert.equal((await db.query('SELECT 1 FROM webcam_replacement.test_instances WHERE id = $1', [id])).rowCount, 1)
+  // The next public JPEG can arrive after the ordinary stream deadline.
+  sequence++
+  await cutovers.advance(id)
+  const extended = (await request('GET', path)).data.cutover
+  assert.equal(Date.parse(extended.deadline) - Date.parse(extended.started_at), 420000)
+  time += 301000
+  sequence++
+  await cutovers.advance(id)
+  assert.equal((await request('GET', path)).data.cutover.deadline, extended.deadline)
   // A new JPEG alone does not satisfy the streaming check.
   snapshotFresh = true
   await cutovers.advance(id)
@@ -350,7 +359,7 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   })
   assert.equal(result.status, 200, JSON.stringify(result.data))
   await cutovers.advance(failed.id)
-  time += 61000
+  time += 181000
   await cutovers.advance(failed.id)
   const rolledBack = (await request('GET', failed.path)).data
   assert.equal(rolledBack.state, 'rolled_back')
@@ -364,6 +373,46 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   assert.equal((await db.query('SELECT 1 FROM webcam_replacement.test_instances WHERE id = $1', [failed.id])).rowCount, 1)
   assert.equal((await db.query('SELECT 1 FROM webcam_replacement.inventory_updates WHERE operation_id = $1', [failed.id])).rowCount, 0)
   assert.ok(encoderRequests.some(entry => entry.body?.generation === `${failed.id}:restore`))
+  const outcome = (await request('GET', failed.path)).data
+  const reopen = {revision: failed.revision, startedAt: outcome.cutover.started_at}
+  assert.equal((await request('POST', failed.path + '/reopen', {...reopen, revision: 99})).status, 409)
+  assert.equal((await request('POST', failed.path + '/reopen', {...reopen, startedAt: new Date(0).toISOString()})).status, 409)
+  await db.query("UPDATE webcam_replacement.cutovers SET phase='restore_blocked', detail='configuration_conflict' WHERE operation_id=$1", [failed.id])
+  assert.equal((await request('POST', failed.path + '/reopen', reopen)).status, 409)
+  await db.query("UPDATE webcam_replacement.cutovers SET detail='reconnect_previous_device' WHERE operation_id=$1", [failed.id])
+  const reopened = await request('POST', failed.path + '/reopen', reopen)
+  assert.equal(reopened.status, 200, JSON.stringify(reopened.data))
+  assert.equal(reopened.data.state, 'preparing')
+  assert.equal(reopened.data.id, failed.id)
+  assert.equal(reopened.data.access_saved, true)
+  assert.deepEqual(reopened.data.target, outcome.target)
+  assert.deepEqual(reopened.data.hardware, outcome.hardware)
+  assert.deepEqual(reopened.data.probes.lab, outcome.probes.lab)
+  assert.equal(reopened.data.probes.site, undefined)
+  assert.equal(reopened.data.cutover, null)
+  assert.deepEqual(await activeConfig(other.id), previous)
+  assert.equal((await request('GET', '/test-instances/' + outcome.test_slug)).status, 200)
+  assert.equal((await request('POST', failed.path + '/reopen', reopen)).status, 409)
+  assert.equal((await request('POST', failed.path + '/activate', {...activation, revision: failed.revision, accessId: failed.id})).status, 409)
+  assert.equal((await db.query('SELECT 1 FROM webcam_replacement.attempt_history WHERE operation_id=$1', [failed.id])).rowCount, 1)
+  // The same staged credentials and UUID must support a second, fully reviewed attempt.
+  const siteAgain = {phase:'site', revision: failed.revision, installed:true}
+  assert.equal((await request('POST', failed.path + '/verify', siteAgain)).status,200)
+  await monitoring.reconcile()
+  assert.equal((await request('POST', failed.path + '/site-frames', siteAgain)).status,200)
+  const again = await request('POST', failed.path + '/activate', {...activation, revision: failed.revision, accessId:failed.id})
+  assert.equal(again.status,200,JSON.stringify(again.data))
+  assert.equal((await request('POST', failed.path + '/rollback', {startedAt:reopen.startedAt})).status,409)
+  snapshotFresh = false
+  await cutovers.advance(failed.id)
+  sequence++
+  await cutovers.advance(failed.id)
+  time += 421000
+  await cutovers.advance(failed.id)
+  const timedOut = (await request('GET', failed.path)).data
+  assert.equal(timedOut.cutover.failure,'snapshot_not_fresh')
+  assert.equal(timedOut.cutover.phase,'restore_encoder')
+  assert.deepEqual(await activeConfig(other.id), previous)
   for (const password of [prepared.password, routerPassword, previous.access.password]) {
     assert.ok(statements.every(sql => !sql.includes(password) && !sql.includes(Buffer.from(password).toString('base64'))))
   }

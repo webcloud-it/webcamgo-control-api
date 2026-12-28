@@ -78,3 +78,19 @@ test('a redirect is never followed for master, variant, segment or initializatio
     assert.deepEqual(requests, expected)
   }
 })
+
+test('snapshot diagnostics separate stale dates, unavailable images and corrupt data', async () => {
+  const since = new Date('2026-12-28T15:11:39.394Z')
+  for (const [status,date,snapshotCode] of [
+    [200, since, 'snapshot_not_fresh'],
+    [200, null, 'snapshot_no_timestamp'],
+    [503, null, 'snapshot_unavailable'],
+    [200, new Date(+since + 5000), 'snapshot_invalid'],
+  ]) {
+    const media = makeLiveMedia({
+      streamBase: master.origin, snapshotBase: 'https://snapshot.example.test',
+      fetchImpl: async () => new Response('invalid', {status, headers: date ? {'Last-Modified':date.toUTCString()} : {}}),
+    })
+    await assert.rejects(media.snapshot({enabled:true,slug,since}), {snapshotCode})
+  }
+})

@@ -19,7 +19,7 @@ const selectStatus = `SELECT s.*, original.slug AS original_slug, r.device_name 
       AS inventory_state,
     CASE WHEN c.operation_id IS NOT NULL THEN jsonb_build_object(
       'phase', c.phase, 'detail', c.detail, 'failure', c.failure,
-      'snapshot_mode', c.snapshot_mode, 'updated_at', c.updated_at
+      'snapshot_mode', c.snapshot_mode, 'updated_at', c.updated_at, 'deadline', c.deadline, 'started_at', c.started_at
     ) END AS cutover
   FROM webcam_replacement.status s
   JOIN public.webcams2 original ON original.id = s.webcam_id
@@ -447,10 +447,20 @@ function replacementRouter({
     res.json(await getStatus(row.id))
   }))
 
+  router.post('/:id/reopen', asyncRoute(async (req, res) => {
+    const id = uuid(req.params.id)
+    const {revision, startedAt} = req.body || {}
+    if (!cutovers?.reopen || !Number.isInteger(revision) || typeof startedAt !== 'string'
+      || !Number.isFinite(Date.parse(startedAt))) throw probeError('Tentativo non valido', 409)
+    await cutovers.reopen(id, revision, startedAt, req.auth.payload.sub)
+    for (const key of maskReviews.keys()) if (key.startsWith(id + ':')) maskReviews.delete(key)
+    res.json(await getStatus(id))
+  }))
+
   router.post('/:id/rollback', asyncRoute(async (req, res) => {
     if (!cutovers) throw probeError('Ripristino non configurato in questo ambiente', 409)
     const id = uuid(req.params.id)
-    await cutovers.rollback(id, req.auth.payload.sub)
+    await cutovers.rollback(id, req.auth.payload.sub, req.body?.startedAt)
     res.json(await getStatus(id))
   }))
 
@@ -533,12 +543,16 @@ function mountReplacementApi(app, dependencies, env = process.env) {
   if (env.WEBCAM_REPLACEMENT_ENCODERS && env.WEBCAM_REPLACEMENT_ENCODER_TOKEN) {
     try {
       const timeout = Number(env.WEBCAM_REPLACEMENT_LIVE_TIMEOUT_SECONDS || 180)
+      const snapshotTimeout = Number(env.WEBCAM_REPLACEMENT_SNAPSHOT_TIMEOUT_SECONDS || 420)
+      if (!Number.isInteger(snapshotTimeout) || snapshotTimeout < 45 || snapshotTimeout > 1800) {
+        throw new Error('Invalid replacement snapshot timeout')
+      }
       if (!Number.isInteger(timeout) || timeout < 45 || timeout > 900) {
         throw new Error('Invalid replacement live timeout')
       }
       const encoders = encoderClients(JSON.parse(env.WEBCAM_REPLACEMENT_ENCODERS), env.WEBCAM_REPLACEMENT_ENCODER_TOKEN)
       cutovers = createCutovers({
-        db, timeoutMs: timeout * 1000,
+        db, timeoutMs: timeout * 1000, snapshotTimeoutMs: snapshotTimeout * 1000,
         encoders,
         media: makeLiveMedia({
           streamBase: env.WEBCAM_REPLACEMENT_STREAM_BASE || 'https://live.webcamgo.com/',

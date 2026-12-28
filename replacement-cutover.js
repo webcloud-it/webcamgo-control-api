@@ -59,7 +59,7 @@ function encoderClients(addresses, token, fetchImpl = fetch) {
   }
 }
 
-function createCutovers({db, encoders, media, timeoutMs = 180000, now = Date.now}) {
+function createCutovers({db, encoders, media, timeoutMs = 180000, snapshotTimeoutMs = 420000, now = Date.now}) {
   async function withLock(id, work, busy = null) {
     const token = randomUUID()
     const {rows: [lease]} = await db.query(
@@ -134,10 +134,20 @@ function createCutovers({db, encoders, media, timeoutMs = 180000, now = Date.now
     }
   }
 
-  async function rollback(id, actor) {
+  async function reopen(id, revision, startedAt, actor) {
+    return withLock(id, token => db.query(
+      'SELECT webcam_replacement.reopen_test($1::uuid,$2::uuid,$3::integer,$4::timestamptz,$5)',
+      [id, token, revision, startedAt, actor]
+    ), 'throw')
+  }
+
+  async function rollback(id, actor, startedAt) {
     return withLock(id, async token => {
       const current = await job(id)
       if (!current) throw probeError('La sostituzione non è stata attivata', 409)
+      if (!startedAt || new Date(current.started_at).getTime() !== Date.parse(startedAt)) {
+        throw probeError('Il tentativo è cambiato. Ricarica la pratica.', 409)
+      }
       if (current.phase === 'restored' || current.phase.startsWith('restore_') && current.phase !== 'restore_blocked') return
       await restoreConfig(token, current, actor, 'operator_requested')
     }, 'throw')
@@ -197,12 +207,20 @@ function createCutovers({db, encoders, media, timeoutMs = 180000, now = Date.now
       ])
       const cursor = stream.status === 'fulfilled' ? stream.value.cursor : current.stream_cursor
       const snapshotMode = snapshot.status === 'fulfilled' ? snapshot.value : null
-      const waiting = !snapshotMode ? 'snapshot_not_fresh' : 'stream_not_advancing'
+      const advancing = stream.status === 'fulfilled' && stream.value.ready
+      const waiting = snapshotMode ? 'stream_not_advancing'
+        : snapshot.reason?.snapshotCode || 'snapshot_unavailable'
+      // The public JPEG is periodic. Only a verified HLS stream earns the extra
+      // time. Use the original start, never a sliding deadline on each poll.
+      const since = restoring ? current.restored_at : current.started_at
+      const deadline = advancing && live.enable_snapshot && !snapshotMode
+        ? new Date(Math.max(Date.parse(current.deadline), Date.parse(since) + snapshotTimeoutMs))
+        : current.deadline
       if (stream.status !== 'fulfilled' || !stream.value.ready || !snapshotMode) {
         await db.query(`UPDATE webcam_replacement.cutovers SET phase = $2, detail = $3, stream_cursor = $4::jsonb,
-          snapshot_mode = $5, updated_at = clock_timestamp()
+          snapshot_mode = $5, deadline = $7::timestamptz, updated_at = clock_timestamp()
           WHERE operation_id = $1::uuid AND webcam_replacement.owns_cutover($1::uuid, $6::uuid)`,
-        [id, restoring ? 'restore_media' : 'media', waiting, cursor, snapshotMode, token])
+        [id, restoring ? 'restore_media' : 'media', waiting, cursor, snapshotMode, token, deadline])
         return
       }
 
@@ -229,7 +247,7 @@ function createCutovers({db, encoders, media, timeoutMs = 180000, now = Date.now
     } finally { running = false }
   }
 
-  return {start, rollback, advance, processPending}
+  return {start, rollback, reopen, advance, processPending}
 }
 
 module.exports = {createCutovers, encoderClients, sourceRevision}
