@@ -40,6 +40,25 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   assert.match(dbUrl.pathname, /^\/webcam_replacement_/)
   const db = new Pool({connectionString: dbUrl.toString()})
   t.after(() => db.end())
+  await db.query(`
+    CREATE TABLE public.webcam_http_api_commands (id integer PRIMARY KEY, name text);
+    CREATE TABLE public.webcam_http_api (webcam_brands_id uuid, webcam_models_id uuid,
+      webcam_software_id uuid, webcam_http_api_commands_id integer, url_template text, auth text);
+    INSERT INTO public.webcam_http_api_commands VALUES (1,'getSnapshot');
+    WITH brand AS (INSERT INTO public.webcam_brands VALUES (gen_random_uuid(),'Test') RETURNING id)
+    UPDATE public.webcam_models SET webcam_brands_id=brand.id FROM brand WHERE model_number='Mockup Model';
+    INSERT INTO public.webcam_http_api SELECT webcam_brands_id,NULL,NULL,1,'generic','digest'
+      FROM public.webcam_models WHERE model_number='Mockup Model';
+    INSERT INTO public.webcam_http_api SELECT webcam_brands_id,id,NULL,1,'model','digest'
+      FROM public.webcam_models WHERE model_number='Mockup Model';
+    INSERT INTO public.webcam_software (webcam_models_id, firmware_version)
+      SELECT id,'Mockup_15_14_13' FROM public.webcam_models WHERE model_number='Mockup Model'
+      ON CONFLICT DO NOTHING;
+    INSERT INTO public.webcam_http_api SELECT m.webcam_brands_id,m.id,s.id,1,'firmware','digest'
+      FROM public.webcam_models m JOIN public.webcam_software s ON s.webcam_models_id=m.id
+      WHERE s.firmware_version='Mockup_15_14_13';
+  `)
+  let rejectPublication = false
   const statements = []
   const hasura = createReplacementDatabase({
     endpoint: 'https://webcamgo.example.test/v1/graphql', secret: 'fixture-hasura',
@@ -148,6 +167,14 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
       validate() {},
       inspect: async () => ({serial_number: reportedSerial, model_number: 'Mockup Model',
         firmware_version: 'Mockup_15_14_13', rtsp_path: '/fixture'}),
+      publicationSnapshot: async (connection, password, rule) => {
+        assert.equal(rule.url_template, 'firmware')
+        assert.equal(rule.auth, 'digest')
+        assert.equal(password, 'synthetic-only')
+        assert.match(connection.host, /^(198\.51\.100|192\.0\.2)\./)
+        if (rejectPublication) throw Object.assign(new Error('HTTP 405'), {status:422})
+        return jpeg
+      },
       preview: async (connection, password, serial, kind) => {
         assert.match(connection.host, /^(198\.51\.100|192\.0\.2)\./)
         assert.equal(password, 'synthetic-only')
@@ -269,6 +296,15 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   reportedSerial = 'SITE-FIXTURE'
   assert.equal((await request('POST', `${path}/verify`, {phase: 'site', revision, installed: true})).status, 200)
   assert.equal((await request('POST', `${path}/site-frames`, {installed: true, revision})).status, 200)
+  rejectPublication = true
+  const refused = await request('POST', path+'/activate', activation)
+  assert.equal(refused.status,422)
+  assert.match(refused.data.message,/405/)
+  assert.deepEqual(await activeConfig(original.id),before)
+  assert.equal((await request('GET',path)).data.probes.site.checks.snapshot,false)
+  rejectPublication = false
+  assert.equal((await request('POST', path+'/verify',{phase:'site',revision,installed:true})).status,200)
+  assert.equal((await request('POST', path+'/site-frames',{revision,installed:true})).status,200)
   const activated = await request('POST', `${path}/activate`, activation)
   assert.equal(activated.status, 200, JSON.stringify(activated.data))
   assert.equal(activated.data.cutover.phase, 'encoder')
@@ -369,19 +405,12 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   await cutovers.advance(failed.id)
   sequence++
   await cutovers.advance(failed.id)
-  assert.equal((await request('GET', failed.path)).data.cutover.phase, 'restored')
-  assert.equal((await db.query('SELECT 1 FROM webcam_replacement.test_instances WHERE id = $1', [failed.id])).rowCount, 1)
-  assert.equal((await db.query('SELECT 1 FROM webcam_replacement.inventory_updates WHERE operation_id = $1', [failed.id])).rowCount, 0)
-  assert.ok(encoderRequests.some(entry => entry.body?.generation === `${failed.id}:restore`))
-  const outcome = (await request('GET', failed.path)).data
+  const outcome = rolledBack
   const reopen = {revision: failed.revision, startedAt: outcome.cutover.started_at}
-  assert.equal((await request('POST', failed.path + '/reopen', {...reopen, revision: 99})).status, 409)
-  assert.equal((await request('POST', failed.path + '/reopen', {...reopen, startedAt: new Date(0).toISOString()})).status, 409)
-  await db.query("UPDATE webcam_replacement.cutovers SET phase='restore_blocked', detail='configuration_conflict' WHERE operation_id=$1", [failed.id])
-  assert.equal((await request('POST', failed.path + '/reopen', reopen)).status, 409)
-  await db.query("UPDATE webcam_replacement.cutovers SET detail='reconnect_previous_device' WHERE operation_id=$1", [failed.id])
-  const reopened = await request('POST', failed.path + '/reopen', reopen)
-  assert.equal(reopened.status, 200, JSON.stringify(reopened.data))
+  const reopened = await request('GET', failed.path)
+  assert.equal(reopened.data.previous_attempt.phase,'restored')
+  assert.ok(encoderRequests.some(entry => entry.body?.generation === `${failed.id}:restore`))
+  assert.equal((await db.query('SELECT 1 FROM webcam_replacement.inventory_updates WHERE operation_id = $1', [failed.id])).rowCount, 0)
   assert.equal(reopened.data.state, 'preparing')
   assert.equal(reopened.data.id, failed.id)
   assert.equal(reopened.data.access_saved, true)
@@ -408,10 +437,43 @@ test('confirmed cutover verifies effective media, cleans private resources, and 
   sequence++
   await cutovers.advance(failed.id)
   time += 421000
+  sequence++
   await cutovers.advance(failed.id)
   const timedOut = (await request('GET', failed.path)).data
-  assert.equal(timedOut.cutover.failure,'snapshot_not_fresh')
-  assert.equal(timedOut.cutover.phase,'restore_encoder')
+  assert.equal(timedOut.cutover.detail,'snapshot_not_fresh')
+  assert.equal(timedOut.cutover.phase,'snapshot_decision')
+  const decision = {startedAt:timedOut.cutover.started_at,decisionAt:timedOut.cutover.updated_at}
+  time += 900000
+  await cutovers.processPending()
+  await cutovers.advance(failed.id)
+  assert.deepEqual((await request('GET',failed.path)).data.cutover,timedOut.cutover)
+  assert.notDeepEqual(await activeConfig(other.id), previous)
+  assert.equal((await request('POST',failed.path+'/retry-snapshot',reopen)).status,409)
+  assert.equal((await request('POST',failed.path+'/retry-snapshot',decision)).data.cutover.phase,'media')
+  assert.equal((await request('POST',failed.path+'/rollback',decision)).status,409)
+  sequence++
+  await cutovers.advance(failed.id)
+  time += 421000
+  sequence++
+  await cutovers.advance(failed.id)
+  const pending = (await request('GET',failed.path)).data.cutover
+  assert.equal(pending.phase,'snapshot_decision')
+  assert.equal((await request('POST',failed.path+'/retry-snapshot',decision)).status,409)
+  assert.equal((await request('POST',failed.path+'/rollback',{...decision, decisionAt:pending.updated_at})).status,200)
+  assert.deepEqual(await activeConfig(other.id), previous)
+  await cutovers.advance(failed.id)
+  time += 181000
+  await cutovers.processPending()
+  const back = (await request('GET',failed.path)).data
+  assert.equal(back.state,'preparing')
+  assert.equal(back.previous_attempt.phase,'restore_blocked')
+  assert.equal(back.previous_attempt.detail,'reconnect_previous_device')
+  assert.equal(back.previous_attempt.failure,'operator_requested')
+  assert.equal(back.access_saved,true)
+  assert.equal(back.probes.site,undefined)
+  assert.deepEqual(back.target,outcome.target)
+  assert.deepEqual(back.probes.lab,outcome.probes.lab)
+  assert.equal((await request('GET','/test-instances/'+outcome.test_slug)).status,200)
   assert.deepEqual(await activeConfig(other.id), previous)
   for (const password of [prepared.password, routerPassword, previous.access.password]) {
     assert.ok(statements.every(sql => !sql.includes(password) && !sql.includes(Buffer.from(password).toString('base64'))))

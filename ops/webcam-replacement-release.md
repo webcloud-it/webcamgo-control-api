@@ -104,16 +104,17 @@ reale, da autorizzare separatamente dall'installazione dei componenti.
    dalla Control API solo per la configurazione sostituita ancora identica.
    La porta Winbox e il comportamento delle altre installazioni restano invariati.
 3. Prima della conferma verificare il JPEG pubblico, la data di modifica e il
-   controllo sulla porta attesa. Il pulsante di riapertura richiede un operatore
-   e rimette in preparazione la stessa pratica. Richiede nuovi controlli sul
-   posto e una nuova conferma. Un conflitto di configurazione blocca il riuso.
+   controllo sulla porta attesa. Il ripristino di un tentativo non riuscito
+   riapre la stessa prova, anche se la vecchia webcam resta scollegata.
+   Richiede nuovi controlli sul posto e una nuova conferma. Un conflitto
+   di configurazione blocca il riuso. Rimane disponibile il recupero manuale.
 4. Per tornare alle versioni precedenti attendere che le verifiche attive
    terminino, ripristinare Facile e checker, poi la Control API. Mantenere
    lo storico privato. Le versioni precedenti possono ignorare la migrazione.
 
 ## Ripristino
 
-- Il timeout o il comando **Ripristina configurazione precedente** attiva
+- Il timeout del live o il comando **Ripristina configurazione precedente** attiva
   il ripristino transazionale e la ricarica mirata. Se l'apparato precedente
   è scollegato, ricollegarlo e scegliere **Riprendi il ripristino** in Facile.
   La verifica del ripristino controlla nuovamente HLS e snapshot. La pratica
@@ -137,3 +138,22 @@ reale, da autorizzare separatamente dall'installazione dei componenti.
   (`WEBCAM_REPLACEMENT_SNAPSHOT_TIMEOUT_SECONDS`), mai inferiore al termine live.
   Ricaricare le schede di Facile aperte prima del rilascio. Il ripristino
   manuale richiede la data di avvio del tentativo per evitare azioni obsolete.
+
+## Verifica del fotogramma e scelta dell’operatore
+
+- Con la pubblicazione abilitata verificare sia ONVIF sia il JPEG ottenuto
+  dal comando HTTP di Eastwind. Il confronto della maschera usa il secondo.
+  La verifica viene ripetuta prima di cambiare sorgente. Un rifiuto HTTP
+  o un’immagine non valida blocca il passaggio senza cambiare la webcam.
+- Se alla scadenza manca solo il fotogramma e un segmento HLS è stato
+  decodificato negli ultimi 45 secondi, il servizio mantiene la sorgente.
+  La pratica resta in attesa anche chiudendo Facile. L’operatore può
+  riavviare la verifica o confermare il ripristino. Nessun aggiornamento
+  dell’inventario prima della conferma effettiva di entrambi i servizi.
+- L’API espone snapshot_decision per le righe media con questo dettaglio.
+  Non tornare alla versione precedente con pratiche in attesa di decisione.
+  Fare prima risolvere la scelta all’operatore. Nessuna nuova migrazione
+  dopo webcam-replacement-reopen.sql. La riapertura conserva la prova
+  in laboratorio e scarta le precedenti conferme sul posto. L’annullamento
+  successivo a una sostituzione già completata segue il flusso storico,
+  poiché al completamento vengono eliminati i dati temporanei.

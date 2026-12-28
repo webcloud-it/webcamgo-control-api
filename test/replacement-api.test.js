@@ -361,3 +361,31 @@ test('creates and resumes a private instance against the disposable PostgreSQL s
   assert.equal((await verified.json()).probes.lab.serial, 'HTTP-FIXTURE')
   assert.deepEqual((await db.query('SELECT webcam_replacement.configuration($1) AS cfg', [original.id])).rows, initial.rows)
 })
+
+test('Eastwind preflight uses the catalogued command and rejects 405, redirects and invalid images', async () => {
+  const connection = {host:'192.0.2.8',http_port:80,rtsp_port:554,user:'fixture',vpn:false}
+  const jpeg = await require('sharp')({create:{width:1600,height:1200,channels:3,background:'blue'}})
+    .jpeg().toBuffer()
+  const rule = {auth:'digest',url_template:'http://{{host}}:{{httpPort}}/ISAPI/Streaming/channels/101/picture'}
+  let calls = 0
+  let response = () => new Response(jpeg)
+  const probes = require('../replacement-probes').makeProbes({
+    authorized: ip => ip === connection.host,
+    fetchCamera: async (url, opts) => {
+      calls++
+      assert.equal(url.href,'http://192.0.2.8/ISAPI/Streaming/channels/101/picture')
+      assert.equal(opts.digestOnly,true)
+      assert.equal(opts.redirect,'error')
+      return response()
+    },
+  })
+  const capture = template => probes.publicationSnapshot(connection,'synthetic',template,AbortSignal.timeout(5000))
+  assert.deepEqual(await capture(rule),jpeg)
+  response = () => new Response(null,{status:405})
+  await assert.rejects(capture(rule),/405/)
+  response = () => new Response(Buffer.alloc(12000))
+  await assert.rejects(capture(rule),/JPEG/)
+  await assert.rejects(capture(undefined),/getSnapshot/)
+  await assert.rejects(capture({...rule,url_template:'http://elsewhere.invalid/camera'}),/getSnapshot/)
+  assert.equal(calls,3)
+})

@@ -13,12 +13,18 @@ const {createSharedMonitoring} = require('./replacement-shared-monitoring')
 const idPattern = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const selectStatus = `SELECT s.*, original.slug AS original_slug, r.device_name AS reserved_router, r.certificate AS reserved_certificate,
     m.model_number, b.name AS manufacturer,
+    (SELECT enable_snapshot FROM public.webcam_details WHERE id = original.webcam_details_id) AS publishes_snapshot,
+    (SELECT jsonb_build_object('phase', h.phase, 'detail', h.detail, 'failure', h.failure, 'at', h.reopened_at)
+      FROM webcam_replacement.attempt_history h WHERE h.operation_id=s.id AND h.revision=s.revision
+      ORDER BY h.reopened_at DESC LIMIT 1) AS previous_attempt,
     EXISTS (SELECT 1 FROM public.webcam_details d WHERE d.id = original.webcam_details_id AND d.mask_params_id IS NOT NULL) AS has_mask,
     EXISTS (SELECT 1 FROM webcam_replacement.staged_access(s.id) a WHERE nullif(a.password, '') IS NOT NULL) AS access_saved,
     CASE WHEN i.operation_id IS NOT NULL THEN (CASE WHEN i.synced_at IS NULL THEN 'pending' ELSE 'synced' END) END
       AS inventory_state,
     CASE WHEN c.operation_id IS NOT NULL THEN jsonb_build_object(
-      'phase', c.phase, 'detail', c.detail, 'failure', c.failure,
+      'phase', CASE WHEN c.detail='snapshot_decision' THEN 'snapshot_decision' ELSE c.phase END,
+      'detail', CASE WHEN c.detail='snapshot_decision' THEN c.stream_cursor->>'snapshotError' ELSE c.detail END,
+      'failure', c.failure,
       'snapshot_mode', c.snapshot_mode, 'updated_at', c.updated_at, 'deadline', c.deadline, 'started_at', c.started_at
     ) END AS cutover
   FROM webcam_replacement.status s
@@ -135,6 +141,47 @@ function replacementRouter({
     if (!row) throw probeError('Sostituzione non trovata', 404)
     return {...row, activation_enabled: Boolean(activationEnabled && cutovers),
       site_live_ready: Boolean(monitoring?.siteReady?.(row))}
+  }
+
+  // Resolve the future Eastwind getSnapshot rule before the public binding
+  // exists. PostgreSQL sorts NULLs last, so model and firmware overrides win.
+  async function captureForPublication(row, connection, password, signal) {
+    const {rows: [rule]} = await db.query(`SELECT a.url_template, a.auth
+      FROM public.webcam_models m
+      LEFT JOIN public.webcam_software s ON s.webcam_models_id=m.id AND s.firmware_version=$2
+      JOIN public.webcam_http_api a ON a.webcam_brands_id=m.webcam_brands_id
+        AND (a.webcam_models_id IS NULL OR a.webcam_models_id=m.id)
+        AND (a.webcam_software_id IS NULL OR a.webcam_software_id=s.id)
+      JOIN public.webcam_http_api_commands k ON k.id=a.webcam_http_api_commands_id
+      WHERE m.id=$1::uuid AND k.name='getSnapshot'
+      ORDER BY a.webcam_models_id, a.webcam_software_id LIMIT 1`,
+    [row.hardware.webcam_models_id, row.hardware.firmware_version])
+    return probes.publicationSnapshot(connection, password, rule, signal)
+  }
+
+  async function verifyAndRecord(row, phase, connection, camera, routerSecret) {
+    const signal = AbortSignal.timeout(35000)
+    const result = await probes.verify(connection, camera, routerSecret, signal)
+    let issue
+    if (row.publishes_snapshot && result.checks.snapshot && result.serial?.toUpperCase() === row.hardware.serial_number) {
+      try { await captureForPublication(row, connection, camera, signal) }
+      catch (error) {
+        result.checks.snapshot = false
+        issue = error.status === 422 ? error.message : 'Verifica del comando Eastwind non riuscita. Riprova.'
+      }
+    }
+    await db.query('SELECT webcam_replacement.record_probe($1::uuid,$2::integer,$3,$4,$5::jsonb)',
+      [row.id, row.revision, phase, result.serial, result.checks])
+    return issue
+  }
+
+  async function preview(row, connection, camera, kind, signal) {
+    if (kind === 'snapshot' && row.publishes_snapshot) {
+      const identity = await probes.inspect(connection, camera)
+      if (identity.serial_number.toUpperCase() !== row.hardware.serial_number) throw probeError('Seriale diverso dalla webcam di collaudo', 409)
+      return captureForPublication(row, connection, camera, signal)
+    }
+    return probes.preview(connection, camera, row.hardware.serial_number, kind, signal)
   }
 
   function verifiedSite(row) {
@@ -355,12 +402,8 @@ function replacementRouter({
     const connection = phaseConnection(row, phase)
     checkRoute(connection, phase)
     const secrets = await probePasswords(row, connection, password, supplied)
-    const result = await runProbe(() => probes.verify(
-      connection, secrets.camera, secrets.router, AbortSignal.timeout(28000)
-    ))
-    await db.query('SELECT webcam_replacement.record_probe($1::uuid,$2::integer,$3,$4,$5::jsonb)',
-      [row.id, revision, phase, result.serial, result.checks])
-    res.json(await getStatus(row.id))
+    const issue = await runProbe(() => verifyAndRecord(row, phase, connection, secrets.camera, secrets.router))
+    res.json({...await getStatus(row.id), snapshot_issue: issue})
   }))
 
   router.post('/:id/preview/:kind', asyncRoute(async (req, res) => {
@@ -380,7 +423,7 @@ function replacementRouter({
     res.on('close', () => disconnect.abort())
     const media = await runProbe(async () => {
       try {
-        const raw = await probes.preview(connection, cameraPassword, row.hardware.serial_number,
+        const raw = await preview(row, connection, cameraPassword,
           masked ? 'snapshot' : kind, disconnect.signal)
         return masked ? await renderMaskedSnapshot(row.original_slug, raw) : raw
       }
@@ -403,10 +446,10 @@ function replacementRouter({
     const {camera} = await probePasswords(row, row.target)
     const result = await runProbe(async () => {
       try {
-        const image = await probes.preview(row.target, camera, row.hardware.serial_number, 'snapshot', AbortSignal.timeout(14000))
+        const image = await preview(row, row.target, camera, 'snapshot', AbortSignal.timeout(14000))
         const masked = await renderMaskedSnapshot(row.original_slug, image)
         return {image: image.toString('base64'), masked: masked.toString('base64')}
-      } catch { throw probeError('Confronto della maschera non riuscito. Riprova dopo aver verificato il fotogramma sul posto.', 422) }
+      } catch (error) { throw error.status === 422 ? error : probeError('Confronto della maschera non riuscito. Riprova dopo aver verificato il fotogramma sul posto.', 422) }
     })
     const current = await getStatus(row.id)
     editable(current, row.revision)
@@ -437,11 +480,8 @@ function replacementRouter({
     if (!access) throw probeError('Credenziali temporanee non disponibili in Directus', 409)
     const password = credential(access.password)
     const routerProbeSecret = await routerPassword(row, row.target, access.router_password)
-    const proof = await runProbe(() => probes.verify(
-      row.target, password, routerProbeSecret, AbortSignal.timeout(28000)
-    ))
-    await db.query('SELECT webcam_replacement.record_probe($1::uuid,$2::integer,$3,$4,$5::jsonb)',
-      [row.id, req.body.revision, 'site', proof.serial, proof.checks])
+    const issue = await runProbe(() => verifyAndRecord(row, 'site', row.target, password, routerProbeSecret))
+    if (issue) throw probeError(issue, 422)
     await cutovers.start({id: row.id, revision: req.body.revision, actor: req.auth.payload.sub,
       accessId: row.id, accessVersion: access.version})
     res.json(await getStatus(row.id))
@@ -457,10 +497,17 @@ function replacementRouter({
     res.json(await getStatus(id))
   }))
 
+  router.post('/:id/retry-snapshot', asyncRoute(async (req, res) => {
+    if (!cutovers?.retrySnapshot) throw probeError('Verifica non disponibile', 409)
+    const id = uuid(req.params.id)
+    await cutovers.retrySnapshot(id, req.body?.startedAt, req.body?.decisionAt)
+    res.json(await getStatus(id))
+  }))
+
   router.post('/:id/rollback', asyncRoute(async (req, res) => {
     if (!cutovers) throw probeError('Ripristino non configurato in questo ambiente', 409)
     const id = uuid(req.params.id)
-    await cutovers.rollback(id, req.auth.payload.sub, req.body?.startedAt)
+    await cutovers.rollback(id, req.auth.payload.sub, req.body?.startedAt, req.body?.decisionAt)
     res.json(await getStatus(id))
   }))
 

@@ -49,9 +49,10 @@ function cameraUrl(protocol, host, port, path, user, pass) {
   return url
 }
 
-async function readImage(response) {
+async function readImage(response, publication = false) {
   if (!response.ok || !response.body) {
     await response.body?.cancel()
+    if (publication) throw probeError(`Fotogramma Eastwind rifiutato (HTTP ${response.status}). Controlla il comando getSnapshot del modello.`, 422)
     throw new Error('Snapshot not available')
   }
   const reader = response.body.getReader()
@@ -62,13 +63,20 @@ async function readImage(response) {
       const {done, value} = await reader.read()
       if (done) break
       length += value.length
-      if (length > 5 * 1024 * 1024) throw new Error('Snapshot exceeds maximum size')
+      if (length > (publication ? 16 : 5) * 1024 * 1024) throw new Error('Snapshot exceeds maximum size')
       chunks.push(value)
     }
   } finally {
     await reader.cancel().catch(() => {})
   }
-  return sharp(Buffer.concat(chunks), {limitInputPixels: 16_000_000})
+  const data = Buffer.concat(chunks)
+  const image = sharp(data, {limitInputPixels: 16_000_000})
+  if (publication) {
+    if (length < 10000 || (await image.metadata()).format !== 'jpeg') throw new Error('Invalid Eastwind JPEG')
+    await image.stats()
+    return data
+  }
+  return image
     .resize({width: 1280, withoutEnlargement: true}).jpeg().toBuffer()
 }
 
@@ -176,6 +184,29 @@ function makeProbes({
     }))
   }
 
+  async function publicationSnapshot(connection, password, rule, signal) {
+    validate(connection)
+    // Only the path comes from the catalogue. Never send credentials to a
+    // different origin, follow a redirect or fall back to ONVIF on failure.
+    const prefix = 'http://{{host}}:{{httpPort}}'
+    const path = rule?.url_template?.startsWith(prefix) && rule.url_template.slice(prefix.length)
+    if (!path || !/^\/(?!\/)[^{}#\\\s]*$/.test(path) || !['digest','basic'].includes(rule.auth)) {
+      throw probeError('Comando getSnapshot assente o non supportato per il modello e il firmware selezionati.', 422)
+    }
+    const url = cameraUrl('http', connection.host, connection.http_port, path)
+    try {
+      const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(10000)])
+      const response = rule.auth === 'digest'
+        ? await fetchCamera(url, {user: connection.user, pass: password, digestOnly: true, requestSignal, redirect: 'error'})
+        : await fetch(url, {headers: {Authorization: 'Basic ' + Buffer.from(connection.user + ':' + password).toString('base64')},
+          signal: requestSignal, redirect: 'error'})
+      return await readImage(response, true)
+    } catch (error) {
+      if (error.status === 422) throw error
+      throw probeError('Eastwind non ha ottenuto un JPEG valido. Controlla il comando getSnapshot e la connessione.', 422)
+    }
+  }
+
   function video(connection, password, signal) {
     return readRtspClip(ffmpeg, cameraUrl(
       'rtsp', connection.host, connection.rtsp_port, connection.url_rtsp, connection.user, password
@@ -243,7 +274,7 @@ function makeProbes({
     return video(connection, password, signal)
   }
 
-  return {validate, inspect, verify, preview, snapshot, network}
+  return {validate, inspect, verify, preview, snapshot, publicationSnapshot, network}
 }
 
 module.exports = {allowedAddresses, makeProbes, probeError, readRtspClip}
