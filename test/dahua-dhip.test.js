@@ -1,0 +1,99 @@
+const assert = require('node:assert/strict')
+const net = require('node:net')
+const test = require('node:test')
+
+const {decodePacket, encodePacket, loginHash, rebootViaDhip} = require('../dahua-dhip')
+
+const REALM = 'Login to 3D00837PAA00157'
+const RANDOM = '1234567890'
+
+function fakeCamera({password = 'segreto', onReboot = 'answer', garbage = false} = {}) {
+  const calls = []
+  const server = net.createServer(socket => {
+    let buffer = Buffer.alloc(0)
+    socket.on('error', () => {})
+    socket.on('data', chunk => {
+      if (garbage) return socket.write('HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n0123456789')
+      buffer = Buffer.concat([buffer, chunk])
+      let decoded = decodePacket(buffer)
+      while (decoded) {
+        buffer = decoded.rest
+        const {payload} = decoded.packet
+        calls.push(payload)
+        const reply = body =>
+          socket.write(encodePacket({session: 77, id: payload.id, payload: {id: payload.id, session: 77, ...body}}))
+        if (payload.method === 'global.login' && !payload.params.password) {
+          reply({
+            result: false,
+            error: {code: 268632079, message: 'Component error: login challenge!'},
+            params: {realm: REALM, random: RANDOM, encryption: 'Default'},
+          })
+        } else if (payload.method === 'global.login') {
+          const expected = loginHash({user: 'admin', pass: password, realm: REALM, random: RANDOM})
+          if (payload.params.password === expected) reply({result: true, params: {keepAliveInterval: 60}})
+          else reply({result: false, error: {code: 268632085, message: 'User or password not valid!'}})
+        } else if (payload.method === 'magicBox.reboot') {
+          if (onReboot === 'answer') reply({result: true})
+          else socket.destroy()
+        }
+        decoded = decodePacket(buffer)
+      }
+    })
+  })
+  return new Promise(resolve =>
+    server.listen(0, '127.0.0.1', () => resolve({server, calls, port: server.address().port}))
+  )
+}
+
+test('il pacchetto ha intestazione DHIP di 32 byte e si rilegge', () => {
+  const packet = encodePacket({session: 5, id: 9, payload: {method: 'x'}})
+  assert.equal(packet.subarray(0, 8).toString('hex'), '2000000044484950')
+  assert.equal(packet.readUInt32LE(16), packet.length - 32)
+  assert.equal(decodePacket(packet.subarray(0, 40)), null)
+  assert.deepEqual(decodePacket(packet).packet, {session: 5, id: 9, payload: {method: 'x'}})
+})
+
+test('accesso con sfida e riavvio confermato', async t => {
+  const camera = await fakeCamera()
+  t.after(() => camera.server.close())
+  const result = await rebootViaDhip({host: '127.0.0.1', port: camera.port, user: 'admin', pass: 'segreto'})
+  assert.deepEqual(result, {confirmed: true})
+  assert.deepEqual(
+    camera.calls.map(call => call.method),
+    ['global.login', 'global.login', 'magicBox.reboot']
+  )
+  assert.equal(camera.calls[2].session, 77)
+})
+
+test('la camera che chiude la connessione al riavvio vale come riavvio inviato', async t => {
+  const camera = await fakeCamera({onReboot: 'drop'})
+  t.after(() => camera.server.close())
+  const result = await rebootViaDhip({host: '127.0.0.1', port: camera.port, user: 'admin', pass: 'segreto'})
+  assert.deepEqual(result, {confirmed: false})
+})
+
+test('password sbagliata: errore di accesso, nessun riavvio', async t => {
+  const camera = await fakeCamera()
+  t.after(() => camera.server.close())
+  await assert.rejects(
+    rebootViaDhip({host: '127.0.0.1', port: camera.port, user: 'admin', pass: 'altra'}),
+    {code: 'login_failed'}
+  )
+  assert.equal(camera.calls.some(call => call.method === 'magicBox.reboot'), false)
+})
+
+test('porta che non parla DHIP e porta chiusa danno errori distinti', async t => {
+  const camera = await fakeCamera({garbage: true})
+  t.after(() => camera.server.close())
+  await assert.rejects(
+    rebootViaDhip({host: '127.0.0.1', port: camera.port, user: 'admin', pass: 'x'}),
+    {code: 'not_dhip'}
+  )
+  const closed = await fakeCamera()
+  const closedPort = closed.port
+  await new Promise(resolve => closed.server.close(resolve))
+  await assert.rejects(
+    rebootViaDhip({host: '127.0.0.1', port: closedPort, user: 'admin', pass: 'x', timeoutMs: 1500}),
+    {code: 'port_unreachable'}
+  )
+})

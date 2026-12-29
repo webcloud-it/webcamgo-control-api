@@ -8,6 +8,7 @@ const {fetch} = require('undici')
 const net = require('net')
 const sharp = require('sharp')
 const {mountReplacementApi} = require('./replacement-api')
+const {rebootViaDhip} = require('./dahua-dhip')
 
 const app = express()
 app.set('trust proxy', 1)
@@ -633,6 +634,41 @@ app.post('/v1/webcams/:id/reboot', async (req, res) => {
       }
 
       return res.json({ok: true, via: 'dahua_cgi'})
+    }
+
+    // Riserva Dahua: porta di servizio TCP (37777 di fabbrica), la stessa dei client Dahua.
+    // Non passa dal server web della camera, quindi vale quando HTTP/ONVIF non rispondono.
+    if (m === 'dahua_dhip') {
+      const sdkPort = Number(req.body?.sdk_port ?? 37777)
+      if (!Number.isInteger(sdkPort) || sdkPort <= 0 || sdkPort > 65535) {
+        return res.status(400).json({ok: false, error: 'bad_request', message: 'sdk_port non valida'})
+      }
+      const host = String(ip).replace(/^https?:\/\//i, '').replace(/[:/].*$/, '')
+      try {
+        const result = await rebootViaDhip({
+          host,
+          port: sdkPort,
+          user: String(user),
+          pass: String(pass),
+          timeoutMs: 8000,
+        })
+        return res.json({
+          ok: true,
+          via: 'dahua_dhip',
+          confirmed: result.confirmed,
+          message: result.confirmed
+            ? `Riavvio accettato dalla camera sulla porta ${sdkPort}`
+            : `Riavvio inviato sulla porta ${sdkPort}, la camera ha chiuso la connessione`,
+        })
+      } catch (e) {
+        const status = e?.code === 'port_unreachable' || e?.code === 'timeout' ? 504 : 502
+        return res.status(status).json({
+          ok: false,
+          error: 'reboot_failed',
+          error_type: e?.code || 'dhip_error',
+          message: e?.message || String(e),
+        })
+      }
     }
 
     // Default: ONVIF systemReboot
