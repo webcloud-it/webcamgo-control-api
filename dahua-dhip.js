@@ -159,7 +159,13 @@ async function rebootWithDhip({host, port, user, pass, timeoutMs}) {
     const client = createClient(socket, timeoutMs)
     const base = {userName: user, clientType: 'Dahua3.0-Web3.0', loginType: 'Direct'}
 
-    const first = (await client.call('global.login', {...base, password: ''})).payload
+    let first
+    try {
+      first = (await client.call('global.login', {...base, password: ''})).payload
+    } catch (error) {
+      error.beforeLogin = true
+      throw error
+    }
     if (first.result !== true) {
       const params = first.params || {}
       if (!LOGIN_CHALLENGE_CODES.has(first.error?.code) || !params.realm || !params.random) {
@@ -319,12 +325,12 @@ function createDvripReader(socket, timeoutMs) {
   })
 
   return {
-    exchange(packet, step, accept) {
+    exchange(packet, step, accept, wait = timeoutMs) {
       if (closed) return Promise.reject(closed)
       return new Promise((resolve, reject) => {
         const timer = setTimeout(
           () => settle(fail('timeout', `La camera non ha risposto a ${step}`)),
-          timeoutMs
+          wait
         )
         waiting = {resolve, reject, timer, accept}
         socket.write(packet)
@@ -359,28 +365,47 @@ async function rebootWithDvrip({host, port, user, pass, timeoutMs}) {
     }
     const session = login.header.readUInt32LE(16)
 
-    try {
-      const id = 1
+    const callJson = async (id, method, params, wait) => {
       const reply = await reader.exchange(
-        encodeDvripJson({session, id, payload: {method: 'magicBox.reboot', params: {delay: 0}, id, session}}),
-        'magicBox.reboot',
-        packet => packet.header[0] === 0xf6
+        encodeDvripJson({session, id, payload: {method, params, id, session}}),
+        method,
+        packet => packet.header[0] === 0xf6,
+        wait
       )
       const bodyText = reply.body.toString('utf8').replace(/\0+$/, '').trim()
-      let payload = {}
       try {
-        payload = bodyText ? JSON.parse(bodyText) : {}
+        return bodyText ? JSON.parse(bodyText) : {}
       } catch {
-        throw fail('reboot_refused', 'Risposta al riavvio non leggibile')
+        return {unreadable: bodyText.slice(0, 80)}
       }
-      if (payload.result !== true) {
-        throw fail('reboot_refused', `Riavvio rifiutato: ${payload.error?.message || 'risposta negativa'}`)
-      }
-      return {confirmed: true}
-    } catch (error) {
-      if (error.code === 'connection_lost') return {confirmed: false}
-      throw error
     }
+
+    // Una lettura innocua dice se la camera parla JSON su questo dialogo.
+    let probe = 'muta'
+    try {
+      const info = await callJson(1, 'magicBox.getDeviceType', null, 3000)
+      probe = info.result === true ? 'ok' : `errore ${info.error?.code ?? info.unreadable ?? '?'}`
+    } catch (error) {
+      if (error.code === 'connection_lost') throw error
+    }
+
+    let lastError = null
+    let id = 2
+    for (const params of [{delay: 0}, null]) {
+      try {
+        const payload = await callJson(id++, 'magicBox.reboot', params, 4000)
+        if (payload.result === true) return {confirmed: true}
+        lastError = fail(
+          'reboot_refused',
+          `Riavvio rifiutato: ${payload.error?.message || payload.error?.code || 'risposta negativa'}`
+        )
+      } catch (error) {
+        if (error.code === 'connection_lost') return {confirmed: false}
+        lastError = error
+      }
+    }
+    lastError.message += ` (dialogo binario, sessione ${session}, lettura di prova: ${probe})`
+    throw lastError
   } finally {
     socket.destroy()
   }
@@ -393,7 +418,11 @@ async function rebootViaDhip({host, port = 37777, user, pass, timeoutMs = 8000})
     const result = await rebootWithDhip({host, port, user, pass, timeoutMs: Math.min(timeoutMs, 4000)})
     return {...result, protocol: 'dhip'}
   } catch (error) {
-    if (!['timeout', 'not_dhip', 'connection_lost'].includes(error.code)) throw error
+    // Solo se il dialogo DHIP non parte proprio si passa a quello binario.
+    if (!error.beforeLogin || !['timeout', 'not_dhip', 'connection_lost'].includes(error.code)) {
+      if (!error.beforeLogin) error.message += ' (dialogo DHIP)'
+      throw error
+    }
   }
   const result = await rebootWithDvrip({host, port, user, pass, timeoutMs})
   return {...result, protocol: 'dvrip'}
