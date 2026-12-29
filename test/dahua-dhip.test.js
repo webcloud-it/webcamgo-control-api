@@ -106,12 +106,23 @@ test('porta che non parla DHIP e porta chiusa danno errori distinti', async t =>
 })
 
 // Camera con firmware vecchio: muta sul dialogo DHIP, risponde solo a quello binario DVRIP.
-function fakeLegacyCamera({password = 'segreto'} = {}) {
+function fakeLegacyCamera({password = 'segreto', ignoreReboot = false} = {}) {
   const seen = []
+  let rebooting = false
   const server = net.createServer(socket => {
     socket.on('error', () => {})
     socket.on('data', chunk => {
       if (chunk[0] === 0x20) return seen.push('dhip')
+      if (chunk[0] === 0x60) {
+        seen.push(`reboot:${chunk.subarray(0, 32).toString('hex')}`)
+        rebooting = !ignoreReboot
+        return
+      }
+      if (chunk[0] === 0xa1) {
+        seen.push('keepalive')
+        if (!rebooting) socket.write(Buffer.concat([Buffer.from([0xb1, 0, 0, 0x68]), Buffer.alloc(28)]))
+        return
+      }
       const reply = (bytes, body = Buffer.alloc(0)) => {
         const header = Buffer.alloc(32)
         Buffer.from(bytes).copy(header, 0)
@@ -160,9 +171,35 @@ test('camera muta sul DHIP: accesso e riavvio con il dialogo binario', async t =
     user: 'admin',
     pass: 'segreto',
     timeoutMs: 1000,
+    rebootSettleMs: 50,
+    keepaliveWaitMs: 300,
   })
   assert.deepEqual(result, {confirmed: true, protocol: 'dvrip'})
-  assert.deepEqual(camera.seen, ['dhip', 'realm', 'login', 'magicBox.getUpTime@4242', 'magicBox.reboot@4242'])
+  assert.deepEqual(camera.seen, [
+    'dhip',
+    'realm',
+    'login',
+    'magicBox.getUpTime@4242',
+    `reboot:60000000000000000100${'00'.repeat(22)}`,
+    'keepalive',
+  ])
+})
+
+test('dialogo binario: se la camera risponde ancora dopo il riavvio, è un errore', async t => {
+  const camera = await fakeLegacyCamera({ignoreReboot: true})
+  t.after(() => camera.server.close())
+  await assert.rejects(
+    rebootViaDhip({
+      host: '127.0.0.1',
+      port: camera.port,
+      user: 'admin',
+      pass: 'segreto',
+      timeoutMs: 1000,
+      rebootSettleMs: 50,
+      keepaliveWaitMs: 300,
+    }),
+    {code: 'reboot_refused'}
+  )
 })
 
 test('dialogo binario con password sbagliata: errore di accesso', async t => {
