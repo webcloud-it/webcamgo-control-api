@@ -219,8 +219,6 @@ const DVRIP_REALM_REQUEST = Buffer.concat([
 const DVRIP_REBOOT = Buffer.alloc(HEADER_SIZE)
 DVRIP_REBOOT[0] = 0x60
 DVRIP_REBOOT[8] = 0x01
-const DVRIP_KEEPALIVE = Buffer.alloc(HEADER_SIZE)
-DVRIP_KEEPALIVE[0] = 0xa1
 const DVRIP_LOGIN_TAIL = Buffer.from([0x05, 0x02, 0x00, 0x08, 0x00, 0x00, 0xa1, 0xaa])
 const DVRIP_LOGIN_ERRORS = {
   '0100': 'credenziali non valide',
@@ -351,8 +349,7 @@ async function rebootWithDvrip({
   user,
   pass,
   timeoutMs,
-  rebootSettleMs = 3000,
-  keepaliveWaitMs = 4000,
+  rebootSettleMs = 800,
 }) {
   const socket = await openSocket({host, port, timeoutMs})
   try {
@@ -410,18 +407,10 @@ async function rebootWithDvrip({
     // senza corpo e senza sessione, sulla connessione già autenticata.
     socket.write(DVRIP_REBOOT)
 
-    // La camera non conferma. Se dopo qualche secondo non risponde più al keepalive, si sta riavviando.
+    // La camera non conferma e resta collegata finché non si spegne (Smart PSS vede cadere la
+    // connessione dopo una trentina di secondi): si lascia il tempo al pacchetto di partire e si chiude.
     await new Promise(resolve => setTimeout(resolve, rebootSettleMs))
-    try {
-      await reader.exchange(DVRIP_KEEPALIVE, 'keepalive', packet => packet.header[0] === 0xb1, keepaliveWaitMs)
-    } catch (error) {
-      if (error.code === 'timeout' || error.code === 'connection_lost') return {confirmed: true}
-      throw error
-    }
-    throw fail(
-      'reboot_refused',
-      `La camera ha ricevuto il riavvio binario ma risponde ancora (lettura di prova: ${probe})`
-    )
+    return {confirmed: false}
   } finally {
     socket.destroy()
   }
