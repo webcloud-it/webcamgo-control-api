@@ -162,7 +162,7 @@ test('camera muta sul DHIP: accesso e riavvio con il dialogo binario', async t =
     timeoutMs: 1000,
   })
   assert.deepEqual(result, {confirmed: true, protocol: 'dvrip'})
-  assert.deepEqual(camera.seen, ['dhip', 'realm', 'login', 'magicBox.getDeviceType@4242', 'magicBox.reboot@4242'])
+  assert.deepEqual(camera.seen, ['dhip', 'realm', 'login', 'magicBox.getUpTime@4242', 'magicBox.reboot@4242'])
 })
 
 test('dialogo binario con password sbagliata: errore di accesso', async t => {

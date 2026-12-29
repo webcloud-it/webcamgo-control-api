@@ -383,8 +383,11 @@ async function rebootWithDvrip({host, port, user, pass, timeoutMs}) {
     // Una lettura innocua dice se la camera parla JSON su questo dialogo.
     let probe = 'muta'
     try {
-      const info = await callJson(1, 'magicBox.getDeviceType', null, 3000)
-      probe = info.result === true ? 'ok' : `errore ${info.error?.code ?? info.unreadable ?? '?'}`
+      const info = await callJson(1, 'magicBox.getUpTime', null, 3000)
+      probe =
+        info.result === true
+          ? `ok, accesa da ${JSON.stringify(info.params ?? {}).slice(0, 80)}`
+          : `errore ${info.error?.code ?? info.unreadable ?? '?'}`
     } catch (error) {
       if (error.code === 'connection_lost') throw error
     }
