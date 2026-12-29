@@ -10,15 +10,6 @@ const sharp = require('sharp')
 const {mountReplacementApi} = require('./replacement-api')
 const {rebootViaDhip} = require('./dahua-dhip')
 
-// Un errore sfuggito in una chiamata verso una camera non deve fermare il servizio per tutti:
-// si registra e si prosegue.
-process.on('uncaughtException', error => {
-  console.error('[FATAL-EVITATO] uncaughtException', error?.stack || error)
-})
-process.on('unhandledRejection', reason => {
-  console.error('[FATAL-EVITATO] unhandledRejection', reason?.stack || reason)
-})
-
 const app = express()
 app.set('trust proxy', 1)
 app.use(express.json({limit: '2mb'}))
@@ -668,7 +659,9 @@ app.post('/v1/webcams/:id/reboot', async (req, res) => {
           protocol: result.protocol,
           message: result.confirmed
             ? `Riavvio accettato dalla camera sulla porta ${sdkPort}`
-            : `Riavvio inviato sulla porta ${sdkPort}, la camera ha chiuso la connessione`,
+            : result.protocol === 'dvrip'
+              ? `Riavvio inviato sulla porta ${sdkPort} con il comando dei firmware vecchi: la camera non dà conferma`
+              : `Riavvio inviato sulla porta ${sdkPort}, la camera ha chiuso la connessione`,
         })
       } catch (e) {
         const status = e?.code === 'port_unreachable' || e?.code === 'timeout' ? 504 : 502

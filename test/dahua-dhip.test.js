@@ -172,34 +172,15 @@ test('camera muta sul DHIP: accesso e riavvio con il dialogo binario', async t =
     pass: 'segreto',
     timeoutMs: 1000,
     rebootSettleMs: 50,
-    keepaliveWaitMs: 300,
   })
-  assert.deepEqual(result, {confirmed: true, protocol: 'dvrip'})
+  assert.deepEqual(result, {confirmed: false, protocol: 'dvrip'})
   assert.deepEqual(camera.seen, [
     'dhip',
     'realm',
     'login',
     'magicBox.getUpTime@4242',
     `reboot:60000000000000000100${'00'.repeat(22)}`,
-    'keepalive',
   ])
-})
-
-test('dialogo binario: se la camera risponde ancora dopo il riavvio, è un errore', async t => {
-  const camera = await fakeLegacyCamera({ignoreReboot: true})
-  t.after(() => camera.server.close())
-  await assert.rejects(
-    rebootViaDhip({
-      host: '127.0.0.1',
-      port: camera.port,
-      user: 'admin',
-      pass: 'segreto',
-      timeoutMs: 1000,
-      rebootSettleMs: 50,
-      keepaliveWaitMs: 300,
-    }),
-    {code: 'reboot_refused'}
-  )
 })
 
 test('dialogo binario con password sbagliata: errore di accesso', async t => {
