@@ -216,6 +216,11 @@ const DVRIP_REALM_REQUEST = Buffer.concat([
   Buffer.alloc(20),
   Buffer.from([0x05, 0x02, 0x01, 0x01, 0x00, 0x00, 0xa1, 0xaa]),
 ])
+const DVRIP_REBOOT = Buffer.alloc(HEADER_SIZE)
+DVRIP_REBOOT[0] = 0x60
+DVRIP_REBOOT[8] = 0x01
+const DVRIP_KEEPALIVE = Buffer.alloc(HEADER_SIZE)
+DVRIP_KEEPALIVE[0] = 0xa1
 const DVRIP_LOGIN_TAIL = Buffer.from([0x05, 0x02, 0x00, 0x08, 0x00, 0x00, 0xa1, 0xaa])
 const DVRIP_LOGIN_ERRORS = {
   '0100': 'credenziali non valide',
@@ -272,7 +277,7 @@ function encodeDvripJson({session, id, payload}) {
 function decodeDvrip(buffer) {
   if (buffer.length < HEADER_SIZE) return null
   const kind = buffer[0]
-  if (kind !== 0xb0 && kind !== 0xf6) {
+  if (kind !== 0xb0 && kind !== 0xb1 && kind !== 0xf6) {
     throw fail('not_dahua', 'La porta risponde ma non parla il protocollo Dahua')
   }
   const length = buffer.readUInt32LE(4)
@@ -340,7 +345,15 @@ function createDvripReader(socket, timeoutMs) {
   }
 }
 
-async function rebootWithDvrip({host, port, user, pass, timeoutMs}) {
+async function rebootWithDvrip({
+  host,
+  port,
+  user,
+  pass,
+  timeoutMs,
+  rebootSettleMs = 4000,
+  keepaliveWaitMs = 6000,
+}) {
   const socket = await openSocket({host, port, timeoutMs})
   try {
     const reader = createDvripReader(socket, timeoutMs)
@@ -392,23 +405,23 @@ async function rebootWithDvrip({host, port, user, pass, timeoutMs}) {
       if (error.code === 'connection_lost') throw error
     }
 
-    let lastError = null
-    let id = 2
-    for (const params of [{delay: 0}, null]) {
-      try {
-        const payload = await callJson(id++, 'magicBox.reboot', params, 4000)
-        if (payload.result === true) return {confirmed: true}
-        lastError = fail(
-          'reboot_refused',
-          `Riavvio rifiutato: ${payload.error?.message || payload.error?.code || 'risposta negativa'}`
-        )
-      } catch (error) {
-        if (error.code === 'connection_lost') return {confirmed: false}
-        lastError = error
-      }
+    // Riavvio binario, lo stesso pacchetto che manda Smart PSS (registrato il 29/12/2026 su una
+    // IPC-HFW4431R-Z con firmware 2016, che ignora magicBox.reboot): comando 0x60, byte 8 = 1,
+    // senza corpo e senza sessione, sulla connessione già autenticata.
+    socket.write(DVRIP_REBOOT)
+
+    // La camera non conferma. Se dopo qualche secondo non risponde più al keepalive, si sta riavviando.
+    await new Promise(resolve => setTimeout(resolve, rebootSettleMs))
+    try {
+      await reader.exchange(DVRIP_KEEPALIVE, 'keepalive', packet => packet.header[0] === 0xb1, keepaliveWaitMs)
+    } catch (error) {
+      if (error.code === 'timeout' || error.code === 'connection_lost') return {confirmed: true}
+      throw error
     }
-    lastError.message += ` (dialogo binario, sessione ${session}, lettura di prova: ${probe})`
-    throw lastError
+    throw fail(
+      'reboot_refused',
+      `La camera ha ricevuto il riavvio binario ma risponde ancora (lettura di prova: ${probe})`
+    )
   } finally {
     socket.destroy()
   }
@@ -416,7 +429,7 @@ async function rebootWithDvrip({host, port, user, pass, timeoutMs}) {
 
 // Prova il dialogo DHIP; se la camera non lo parla (firmware vecchi: resta muta o chiude),
 // ripete con il dialogo binario DVRIP sulla stessa porta.
-async function rebootViaDhip({host, port = 37777, user, pass, timeoutMs = 8000}) {
+async function rebootViaDhip({host, port = 37777, user, pass, timeoutMs = 8000, ...timing}) {
   try {
     const result = await rebootWithDhip({host, port, user, pass, timeoutMs: Math.min(timeoutMs, 4000)})
     return {...result, protocol: 'dhip'}
@@ -427,7 +440,7 @@ async function rebootViaDhip({host, port = 37777, user, pass, timeoutMs = 8000})
       throw error
     }
   }
-  const result = await rebootWithDvrip({host, port, user, pass, timeoutMs})
+  const result = await rebootWithDvrip({host, port, user, pass, timeoutMs, ...timing})
   return {...result, protocol: 'dvrip'}
 }
 
