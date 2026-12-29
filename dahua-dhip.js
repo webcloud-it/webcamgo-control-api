@@ -351,8 +351,8 @@ async function rebootWithDvrip({
   user,
   pass,
   timeoutMs,
-  rebootSettleMs = 4000,
-  keepaliveWaitMs = 6000,
+  rebootSettleMs = 3000,
+  keepaliveWaitMs = 4000,
 }) {
   const socket = await openSocket({host, port, timeoutMs})
   try {

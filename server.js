@@ -10,6 +10,15 @@ const sharp = require('sharp')
 const {mountReplacementApi} = require('./replacement-api')
 const {rebootViaDhip} = require('./dahua-dhip')
 
+// Un errore sfuggito in una chiamata verso una camera non deve fermare il servizio per tutti:
+// si registra e si prosegue.
+process.on('uncaughtException', error => {
+  console.error('[FATAL-EVITATO] uncaughtException', error?.stack || error)
+})
+process.on('unhandledRejection', reason => {
+  console.error('[FATAL-EVITATO] unhandledRejection', reason?.stack || reason)
+})
+
 const app = express()
 app.set('trust proxy', 1)
 app.use(express.json({limit: '2mb'}))
