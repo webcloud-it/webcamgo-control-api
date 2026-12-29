@@ -656,6 +656,7 @@ app.post('/v1/webcams/:id/reboot', async (req, res) => {
           ok: true,
           via: 'dahua_dhip',
           confirmed: result.confirmed,
+          protocol: result.protocol,
           message: result.confirmed
             ? `Riavvio accettato dalla camera sulla porta ${sdkPort}`
             : `Riavvio inviato sulla porta ${sdkPort}, la camera ha chiuso la connessione`,

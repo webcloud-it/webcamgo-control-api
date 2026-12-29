@@ -153,7 +153,7 @@ function createClient(socket, timeoutMs) {
   }
 }
 
-async function rebootViaDhip({host, port = 37777, user, pass, timeoutMs = 8000}) {
+async function rebootWithDhip({host, port, user, pass, timeoutMs}) {
   const socket = await openSocket({host, port, timeoutMs})
   try {
     const client = createClient(socket, timeoutMs)
@@ -201,4 +201,212 @@ async function rebootViaDhip({host, port = 37777, user, pass, timeoutMs = 8000})
   }
 }
 
-module.exports = {HEADER_SIZE, decodePacket, encodePacket, loginHash, rebootViaDhip}
+// ── DVRIP: il dialogo binario dei firmware più vecchi (quello dei client Dahua storici) ──
+// Stessa porta. Accesso con due pacchetti binari (richiesta di realm e casuale, poi hash),
+// quindi le chiamate JSON viaggiano in pacchetti 0xf6.
+
+const DVRIP_REALM_REQUEST = Buffer.concat([
+  Buffer.from([0xa0, 0x01, 0x00, 0x00]),
+  Buffer.alloc(20),
+  Buffer.from([0x05, 0x02, 0x01, 0x01, 0x00, 0x00, 0xa1, 0xaa]),
+])
+const DVRIP_LOGIN_TAIL = Buffer.from([0x05, 0x02, 0x00, 0x08, 0x00, 0x00, 0xa1, 0xaa])
+const DVRIP_LOGIN_ERRORS = {
+  '0100': 'credenziali non valide',
+  '0101': 'utente non valido',
+  '0104': 'account bloccato',
+  '0111': 'camera non inizializzata',
+  '0113': 'accesso non previsto dalla camera',
+  '0303': 'utente già collegato',
+}
+
+// Hash "gen1" delle password Dahua: MD5 compresso in 8 caratteri alfanumerici.
+function gen1Hash(pass) {
+  const digest = crypto.createHash('md5').update(pass, 'latin1').digest()
+  let out = ''
+  for (let i = 0; i < digest.length; i += 2) {
+    let code = (digest[i] + digest[i + 1]) % 62
+    if (code < 10) code += 48
+    else if (code < 36) code += 55
+    else code += 61
+    out += String.fromCharCode(code)
+  }
+  return out
+}
+
+function dvripLoginHash({user, pass, realm, random}) {
+  return (
+    `${user}&&` +
+    loginHash({user, pass, realm, random}) +
+    md5Upper(`${user}:${random}:${gen1Hash(pass)}`)
+  )
+}
+
+function encodeDvripLogin(hash) {
+  const body = Buffer.from(hash, 'latin1')
+  const header = Buffer.alloc(HEADER_SIZE)
+  header.writeUInt32BE(0xa0050000, 0)
+  header.writeUInt32LE(body.length, 4)
+  DVRIP_LOGIN_TAIL.copy(header, 24)
+  return Buffer.concat([header, body])
+}
+
+function encodeDvripJson({session, id, payload}) {
+  const body = Buffer.from(JSON.stringify(payload), 'utf8')
+  const header = Buffer.alloc(HEADER_SIZE)
+  header.writeUInt32BE(0xf6000000, 0)
+  header.writeUInt32LE(body.length, 4)
+  header.writeUInt32LE(id >>> 0, 8)
+  header.writeUInt32LE(body.length, 16)
+  header.writeUInt32LE(session >>> 0, 24)
+  return Buffer.concat([header, body])
+}
+
+// Restituisce {header, body, rest} se c'è un pacchetto DVRIP completo, altrimenti null.
+function decodeDvrip(buffer) {
+  if (buffer.length < HEADER_SIZE) return null
+  const kind = buffer[0]
+  if (kind !== 0xb0 && kind !== 0xf6) {
+    throw fail('not_dahua', 'La porta risponde ma non parla il protocollo Dahua')
+  }
+  const length = buffer.readUInt32LE(4)
+  if (length > MAX_BODY) throw fail('not_dahua', 'Risposta Dahua troppo grande')
+  if (buffer.length < HEADER_SIZE + length) return null
+  return {
+    header: buffer.subarray(0, HEADER_SIZE),
+    body: buffer.subarray(HEADER_SIZE, HEADER_SIZE + length),
+    rest: buffer.subarray(HEADER_SIZE + length),
+  }
+}
+
+function createDvripReader(socket, timeoutMs) {
+  let buffer = Buffer.alloc(0)
+  let waiting = null
+  let closed = null
+
+  const settle = (error, packet) => {
+    if (!waiting) return
+    const current = waiting
+    waiting = null
+    clearTimeout(current.timer)
+    if (error) current.reject(error)
+    else current.resolve(packet)
+  }
+  const drain = () => {
+    if (!waiting) return
+    try {
+      let decoded = decodeDvrip(buffer)
+      while (decoded) {
+        buffer = decoded.rest
+        if (waiting.accept(decoded)) return settle(null, decoded)
+        decoded = decodeDvrip(buffer)
+      }
+    } catch (error) {
+      settle(error)
+    }
+  }
+  socket.on('data', chunk => {
+    buffer = Buffer.concat([buffer, chunk])
+    drain()
+  })
+  socket.on('error', error => {
+    closed = fail('connection_lost', `Connessione interrotta: ${error.code || error.message}`)
+    settle(closed)
+  })
+  socket.on('close', () => {
+    closed = closed || fail('connection_lost', 'Connessione chiusa dalla camera')
+    settle(closed)
+  })
+
+  return {
+    exchange(packet, step, accept) {
+      if (closed) return Promise.reject(closed)
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(
+          () => settle(fail('timeout', `La camera non ha risposto a ${step}`)),
+          timeoutMs
+        )
+        waiting = {resolve, reject, timer, accept}
+        socket.write(packet)
+        drain()
+      })
+    },
+  }
+}
+
+async function rebootWithDvrip({host, port, user, pass, timeoutMs}) {
+  const socket = await openSocket({host, port, timeoutMs})
+  try {
+    const reader = createDvripReader(socket, timeoutMs)
+    const isLoginReply = packet => packet.header[0] === 0xb0
+
+    const challenge = await reader.exchange(DVRIP_REALM_REQUEST, 'la richiesta di accesso', isLoginReply)
+    const text = challenge.body.toString('latin1')
+    const realm = (text.match(/Login to[^\r\n]*/) || [])[0]
+    const random = (text.match(/Random:\s*([^\r\n]+)/i) || [])[1]
+    if (!realm || !random) {
+      throw fail('login_unsupported', 'La camera non ha fornito la sfida di accesso')
+    }
+
+    const login = await reader.exchange(
+      encodeDvripLogin(dvripLoginHash({user, pass, realm, random: random.trim()})),
+      "l'accesso",
+      isLoginReply
+    )
+    const code = login.header.subarray(8, 10).toString('hex')
+    if (code !== '0008') {
+      throw fail('login_failed', `Accesso rifiutato: ${DVRIP_LOGIN_ERRORS[code] || `codice ${code}`}`)
+    }
+    const session = login.header.readUInt32LE(16)
+
+    try {
+      const id = 1
+      const reply = await reader.exchange(
+        encodeDvripJson({session, id, payload: {method: 'magicBox.reboot', params: {delay: 0}, id, session}}),
+        'magicBox.reboot',
+        packet => packet.header[0] === 0xf6
+      )
+      const bodyText = reply.body.toString('utf8').replace(/\0+$/, '').trim()
+      let payload = {}
+      try {
+        payload = bodyText ? JSON.parse(bodyText) : {}
+      } catch {
+        throw fail('reboot_refused', 'Risposta al riavvio non leggibile')
+      }
+      if (payload.result !== true) {
+        throw fail('reboot_refused', `Riavvio rifiutato: ${payload.error?.message || 'risposta negativa'}`)
+      }
+      return {confirmed: true}
+    } catch (error) {
+      if (error.code === 'connection_lost') return {confirmed: false}
+      throw error
+    }
+  } finally {
+    socket.destroy()
+  }
+}
+
+// Prova il dialogo DHIP; se la camera non lo parla (firmware vecchi: resta muta o chiude),
+// ripete con il dialogo binario DVRIP sulla stessa porta.
+async function rebootViaDhip({host, port = 37777, user, pass, timeoutMs = 8000}) {
+  try {
+    const result = await rebootWithDhip({host, port, user, pass, timeoutMs: Math.min(timeoutMs, 4000)})
+    return {...result, protocol: 'dhip'}
+  } catch (error) {
+    if (!['timeout', 'not_dhip', 'connection_lost'].includes(error.code)) throw error
+  }
+  const result = await rebootWithDvrip({host, port, user, pass, timeoutMs})
+  return {...result, protocol: 'dvrip'}
+}
+
+module.exports = {
+  HEADER_SIZE,
+  decodeDvrip,
+  decodePacket,
+  dvripLoginHash,
+  encodeDvripJson,
+  encodePacket,
+  gen1Hash,
+  loginHash,
+  rebootViaDhip,
+}
